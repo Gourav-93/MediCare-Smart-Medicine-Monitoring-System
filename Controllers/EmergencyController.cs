@@ -66,11 +66,11 @@ public class EmergencyController : ControllerBase
 
         _context.EmergencyAlerts.Add(emergency);
 
-        // Find all linked caregivers
+        // Find only approved caregivers
         var caregivers = await _context.CaregiverPatients
             .Include(cp => cp.Caregiver)
                 .ThenInclude(c => c.User)
-            .Where(cp => cp.PatientId == patient.Id)
+            .Where(cp => cp.PatientId == patient.Id && cp.Status == "APPROVED")
             .ToListAsync();
 
         foreach (var caregiverPatient in caregivers)
@@ -138,7 +138,7 @@ public class EmergencyController : ControllerBase
         var userId = GetCurrentUserId();
         var role = GetCurrentRole();
 
-        if (userId <= 0 && role != "ADMIN")
+        if (userId <= 0)
             return Unauthorized();
 
         if (role == "PATIENT")
@@ -171,7 +171,8 @@ public class EmergencyController : ControllerBase
                 .Where(e =>
                     _context.CaregiverPatients.Any(cp =>
                         cp.CaregiverId == caregiver.Id &&
-                        cp.PatientId == e.PatientId))
+                        cp.PatientId == e.PatientId &&
+                        cp.Status == "APPROVED"))
                 .OrderByDescending(e => e.CreatedAt)
                 .ToListAsync();
 
@@ -195,7 +196,7 @@ public class EmergencyController : ControllerBase
         var userId = GetCurrentUserId();
         var role = GetCurrentRole();
 
-        if (userId <= 0 && role != "ADMIN")
+        if (userId <= 0)
             return Unauthorized();
 
         var emergency = await _context.EmergencyAlerts
@@ -221,7 +222,8 @@ public class EmergencyController : ControllerBase
             var linked = await _context.CaregiverPatients
                 .AnyAsync(cp =>
                     cp.CaregiverId == caregiver.Id &&
-                    cp.PatientId == emergency.PatientId);
+                    cp.PatientId == emergency.PatientId &&
+                    cp.Status == "APPROVED");
 
             if (!linked)
                 return Forbid();
@@ -251,7 +253,7 @@ public class EmergencyController : ControllerBase
         var userId = GetCurrentUserId();
         var role = GetCurrentRole();
 
-        if (userId <= 0 && role != "ADMIN")
+        if (userId <= 0)
             return Unauthorized();
 
         if (role == "PATIENT")
@@ -266,7 +268,7 @@ public class EmergencyController : ControllerBase
             var caregiverLink = await _context.CaregiverPatients
                 .Include(cp => cp.Caregiver)
                     .ThenInclude(c => c.User)
-                .FirstOrDefaultAsync(cp => cp.PatientId == patient.Id);
+                .FirstOrDefaultAsync(cp => cp.PatientId == patient.Id && cp.Status == "APPROVED");
 
             return Ok(new EmergencyContactsDto
             {
@@ -287,7 +289,7 @@ public class EmergencyController : ControllerBase
 
             var linkQuery = _context.CaregiverPatients
                 .Include(cp => cp.Patient)
-                .Where(cp => cp.CaregiverId == caregiver.Id);
+                .Where(cp => cp.CaregiverId == caregiver.Id && cp.Status == "APPROVED");
 
             if (patientId.HasValue)
             {
@@ -336,7 +338,7 @@ public class EmergencyController : ControllerBase
         var userId = GetCurrentUserId();
         var role = GetCurrentRole();
 
-        if (userId <= 0 && role != "ADMIN")
+        if (userId <= 0)
             return Unauthorized();
 
         if (role == "PATIENT")
@@ -367,7 +369,7 @@ public class EmergencyController : ControllerBase
 
             var linkQuery = _context.CaregiverPatients
                 .Include(cp => cp.Patient)
-                .Where(cp => cp.CaregiverId == caregiver.Id);
+                .Where(cp => cp.CaregiverId == caregiver.Id && cp.Status == "APPROVED");
 
             if (patientId.HasValue)
             {
