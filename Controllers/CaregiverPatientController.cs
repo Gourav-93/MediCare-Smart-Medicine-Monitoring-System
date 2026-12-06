@@ -11,6 +11,7 @@ namespace MediCare.Controllers;
 [ApiController]
 [Route("api/Caregiverpatient")]
 [Authorize]
+[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 public class CaregiverPatientController : ControllerBase
 {
     private readonly ICaregiverPatientService _service;
@@ -28,7 +29,7 @@ public class CaregiverPatientController : ControllerBase
     {
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
 
-        if (!int.TryParse(userId, out var id))
+        if (!int.TryParse(userId, out var id) || id <= 0)
         {
             return 0;
         }
@@ -41,163 +42,157 @@ public class CaregiverPatientController : ControllerBase
         return User.FindFirstValue(ClaimTypes.Role) ?? string.Empty;
     }
 
+    // Caregivers may request access, but only the patient may approve it.
     [HttpPost("link")]
-    [Authorize(Roles = "ADMIN,CAREGIVER,PATIENT")]
-    public async Task<IActionResult> LinkPatient(
-        CaregiverPatientDto dto)
+    [Authorize(Roles = "CAREGIVER,PATIENT")]
+    public async Task<IActionResult> LinkPatient(CaregiverPatientDto dto)
     {
+        var userId = GetCurrentUserId();
+        if (userId <= 0) return Unauthorized();
+
         var role = GetCurrentRole();
-        var currentUserId = GetCurrentUserId();
-
-        if (currentUserId <= 0)
-        {
-            return Unauthorized();
-        }
-
         if (role == "CAREGIVER")
         {
             var caregiver = await _context.Caregivers
-                .FirstOrDefaultAsync(c => c.UserId == currentUserId);
-
-            if (caregiver == null)
-            {
-                return NotFound(new { message = "Caregiver profile not found." });
-            }
-
+                .AsNoTracking().FirstOrDefaultAsync(c => c.UserId == userId);
+            if (caregiver == null) return Forbid();
+            if (dto.CaregiverId > 0 && dto.CaregiverId != caregiver.Id)
+                return Forbid();
             dto.CaregiverId = caregiver.Id;
 
-            // Resolve Patient by Email if PatientId is not provided
             if (dto.PatientId <= 0 && !string.IsNullOrWhiteSpace(dto.PatientEmail))
             {
-                var pUser = await _context.Users
-                    .FirstOrDefaultAsync(u => u.Email.ToLower() == dto.PatientEmail.Trim().ToLower() && u.Role == "PATIENT");
-
-                if (pUser == null)
-                {
-                    return NotFound(new { message = $"No registered Patient found with email '{dto.PatientEmail}'." });
-                }
-
-                var pat = await _context.Patients
-                    .FirstOrDefaultAsync(p => p.UserId == pUser.Id);
-
-                if (pat == null)
-                {
-                    return NotFound(new { message = "Patient profile record not found." });
-                }
-
-                dto.PatientId = pat.Id;
-            }
-
-            if (dto.PatientId <= 0)
-            {
-                return BadRequest(new { message = "Valid PatientId or PatientEmail is required." });
+                var email = dto.PatientEmail.Trim().ToLowerInvariant();
+                dto.PatientId = await _context.Patients
+                    .Where(p => p.User.Email.ToLower() == email && p.User.Role == "PATIENT")
+                    .Select(p => p.Id).FirstOrDefaultAsync();
             }
         }
         else if (role == "PATIENT")
         {
             var patient = await _context.Patients
-                .FirstOrDefaultAsync(p => p.UserId == currentUserId);
-
-            if (patient == null)
-            {
-                return NotFound("Patient profile not found.");
-            }
-
-            // Ensure patient can only link for their own profile
+                .AsNoTracking().FirstOrDefaultAsync(p => p.UserId == userId);
+            if (patient == null) return Forbid();
             if (dto.PatientId > 0 && dto.PatientId != patient.Id)
-            {
                 return Forbid();
-            }
-
             dto.PatientId = patient.Id;
 
-            // Resolve Caregiver by Email if CaregiverId is not provided
             if (dto.CaregiverId <= 0 && !string.IsNullOrWhiteSpace(dto.CaregiverEmail))
             {
-                var cgUser = await _context.Users
-                    .FirstOrDefaultAsync(u => u.Email.ToLower() == dto.CaregiverEmail.ToLower() && u.Role == "CAREGIVER");
-
-                if (cgUser == null)
-                {
-                    return NotFound("Caregiver with that email not found.");
-                }
-
-                var cg = await _context.Caregivers
-                    .FirstOrDefaultAsync(c => c.UserId == cgUser.Id);
-
-                if (cg == null)
-                {
-                    return NotFound("Caregiver profile not found.");
-                }
-
-                dto.CaregiverId = cg.Id;
-            }
-
-            if (dto.CaregiverId <= 0)
-            {
-                return BadRequest("Valid CaregiverId or CaregiverEmail is required.");
+                var email = dto.CaregiverEmail.Trim().ToLowerInvariant();
+                dto.CaregiverId = await _context.Caregivers
+                    .Where(c => c.User.Email.ToLower() == email && c.User.Role == "CAREGIVER")
+                    .Select(c => c.Id).FirstOrDefaultAsync();
             }
         }
-        else if (role == "ADMIN")
-        {
-            if (dto.CaregiverId <= 0)
-            {
-                return BadRequest("Valid caregiverId is required.");
-            }
+        else return Forbid();
 
-            if (dto.PatientId <= 0 && string.IsNullOrWhiteSpace(dto.PatientEmail))
-            {
-                return BadRequest("Either PatientId or PatientEmail is required.");
-            }
-
-            if (dto.PatientId <= 0 && !string.IsNullOrWhiteSpace(dto.PatientEmail))
-            {
-                var pUser = await _context.Users
-                    .FirstOrDefaultAsync(u => u.Email.ToLower() == dto.PatientEmail.ToLower() && u.Role == "PATIENT");
-
-                if (pUser == null)
-                {
-                    return NotFound("Patient with that email not found.");
-                }
-
-                var pat = await _context.Patients
-                    .FirstOrDefaultAsync(p => p.UserId == pUser.Id);
-
-                if (pat == null)
-                {
-                    return NotFound("Patient profile not found.");
-                }
-
-                dto.PatientId = pat.Id;
-            }
-        }
-
-        var caregiverExists = await _context.Caregivers
-            .AnyAsync(c => c.Id == dto.CaregiverId);
-
-        if (!caregiverExists)
-        {
-            return NotFound("Caregiver not found.");
-        }
-
-        var patientExists = await _context.Patients
-            .AnyAsync(p => p.Id == dto.PatientId);
-
-        if (!patientExists)
-        {
-            return NotFound("Patient not found.");
-        }
+        if (dto.PatientId <= 0 || dto.CaregiverId <= 0)
+            return BadRequest(new { message = "Valid patient and caregiver details are required." });
 
         try
         {
-            var result = await _service.LinkPatientAsync(dto);
-
-            return Ok(result);
+            var request = await _service.LinkPatientAsync(dto);
+            // Even a patient-created request remains pending until explicit approval.
+            return Ok(new
+            {
+                request.Id,
+                request.CaregiverId,
+                request.PatientId,
+                request.RelationType,
+                request.Status,
+                request.CreatedAt,
+                message = "Linking request created. Patient approval is required."
+            });
         }
         catch (ArgumentException ex)
         {
-            return BadRequest(ex.Message);
+            return BadRequest(new { message = ex.Message });
         }
+    }
+
+    [HttpGet("requests/received")]
+    [Authorize(Roles = "PATIENT")]
+    public async Task<IActionResult> GetReceivedRequests()
+    {
+        var userId = GetCurrentUserId();
+        if (userId <= 0) return Unauthorized();
+        var patientId = await _context.Patients
+            .Where(p => p.UserId == userId).Select(p => p.Id).FirstOrDefaultAsync();
+        if (patientId <= 0) return Forbid();
+
+        var requests = await _service.GetPendingRequestsByPatientIdAsync(patientId);
+        return Ok(requests.Select(r => new
+        {
+            r.Id,
+            r.CaregiverId,
+            r.PatientId,
+            caregiverName = r.Caregiver?.User?.Name,
+            caregiverEmail = r.Caregiver?.User?.Email,
+            r.RelationType,
+            r.Status,
+            r.CreatedAt
+        }));
+    }
+
+    [HttpGet("requests/sent")]
+    [Authorize(Roles = "CAREGIVER")]
+    public async Task<IActionResult> GetSentRequests()
+    {
+        var userId = GetCurrentUserId();
+        if (userId <= 0) return Unauthorized();
+        var caregiverId = await _context.Caregivers
+            .Where(c => c.UserId == userId).Select(c => c.Id).FirstOrDefaultAsync();
+        if (caregiverId <= 0) return Forbid();
+
+        var requests = await _service.GetPendingRequestsByCaregiverIdAsync(caregiverId);
+        return Ok(requests.Select(r => new
+        {
+            r.Id,
+            r.CaregiverId,
+            r.PatientId,
+            r.RelationType,
+            r.Status,
+            r.CreatedAt
+        }));
+    }
+
+    [HttpPost("requests/{requestId:int}/approve")]
+    [Authorize(Roles = "PATIENT")]
+    public async Task<IActionResult> ApproveRequest(int requestId)
+    {
+        return await ProcessRequestAsync(requestId, true);
+    }
+
+    [HttpPost("requests/{requestId:int}/reject")]
+    [Authorize(Roles = "PATIENT")]
+    public async Task<IActionResult> RejectRequest(int requestId)
+    {
+        return await ProcessRequestAsync(requestId, false);
+    }
+
+    private async Task<IActionResult> ProcessRequestAsync(int requestId, bool approve)
+    {
+        if (requestId <= 0) return BadRequest(new { message = "Invalid request ID." });
+        var userId = GetCurrentUserId();
+        if (userId <= 0) return Unauthorized();
+        if (GetCurrentRole() != "PATIENT") return Forbid();
+        var patientId = await _context.Patients
+            .Where(p => p.UserId == userId).Select(p => p.Id).FirstOrDefaultAsync();
+        if (patientId <= 0) return Forbid();
+
+        var updated = approve
+            ? await _service.ApproveRequestAsync(requestId, patientId)
+            : await _service.RejectRequestAsync(requestId, patientId);
+
+        if (!updated)
+            return NotFound(new { message = "Pending request not found." });
+
+        return Ok(new
+        {
+            message = approve ? "Request approved." : "Request rejected.",
+            status = approve ? "APPROVED" : "REJECTED"
+        });
     }
 
     [HttpGet("caregiver/{caregiverId}")]
@@ -212,6 +207,7 @@ public class CaregiverPatientController : ControllerBase
 
         var role = GetCurrentRole();
         var currentUserId = GetCurrentUserId();
+        if (currentUserId <= 0) return Unauthorized();
 
         var caregiver = await _context.Caregivers
             .FirstOrDefaultAsync(c => c.Id == caregiverId);
@@ -231,7 +227,29 @@ public class CaregiverPatientController : ControllerBase
         var patients = await _service
             .GetPatientsAsync(caregiverId);
 
-        return Ok(patients);
+        return Ok(patients.Select(cp => new
+        {
+            cp.Id, cp.CaregiverId, cp.PatientId, cp.RelationType,
+            cp.CaregivingNotes, cp.IsPrimary, cp.CreatedAt,
+            cp.Status, cp.ApprovedAt, cp.RejectedAt,
+            Patient = new
+            {
+                cp.Patient.Id, cp.Patient.UserId,
+                cp.Patient.DateOfBirth, cp.Patient.EmergencyContact,
+                cp.Patient.DoctorContact, cp.Patient.BloodGroup,
+                cp.Patient.DoctorName, cp.Patient.HospitalOrClinicName,
+                cp.Patient.MedicalConditions, cp.Patient.Allergies,
+                cp.Patient.PastMedicalHistory, cp.Patient.MedicalNotes,
+                User = new
+                {
+                    cp.Patient.User.Id, cp.Patient.User.Name,
+                    cp.Patient.User.Email, cp.Patient.User.PhoneNumber,
+                    cp.Patient.User.Gender, cp.Patient.User.Address,
+                    cp.Patient.User.City, cp.Patient.User.ProfilePhotoUrl,
+                    cp.Patient.User.Role, cp.Patient.User.CreatedAt
+                }
+            }
+        }));
     }
 
     // =========================================================
@@ -253,6 +271,7 @@ public class CaregiverPatientController : ControllerBase
 
         var role = GetCurrentRole();
         var currentUserId = GetCurrentUserId();
+        if (currentUserId <= 0) return Unauthorized();
 
         var patient = await _context.Patients
             .FirstOrDefaultAsync(p => p.Id == patientId);
@@ -281,10 +300,7 @@ public class CaregiverPatientController : ControllerBase
                 return Forbid();
             }
 
-            var isLinked = await _context.CaregiverPatients
-                .AnyAsync(cp =>
-                    cp.CaregiverId == caregiver.Id &&
-                    cp.PatientId == patientId);
+            var isLinked = await _service.IsApprovedAsync(caregiver.Id, patientId);
 
             if (!isLinked)
             {
@@ -295,7 +311,25 @@ public class CaregiverPatientController : ControllerBase
         var caregivers = await _service
             .GetCaregiversAsync(patientId);
 
-        return Ok(caregivers);
+        return Ok(caregivers.Select(cp => new
+        {
+            cp.Id, cp.CaregiverId, cp.PatientId, cp.RelationType,
+            cp.CaregivingNotes, cp.IsPrimary, cp.CreatedAt,
+            cp.Status, cp.ApprovedAt, cp.RejectedAt,
+            Caregiver = new
+            {
+                cp.Caregiver.Id, cp.Caregiver.UserId,
+                cp.Caregiver.Relationship, cp.Caregiver.PreferredContactMethod,
+                User = new
+                {
+                    cp.Caregiver.User.Id, cp.Caregiver.User.Name,
+                    cp.Caregiver.User.Email, cp.Caregiver.User.PhoneNumber,
+                    cp.Caregiver.User.Gender, cp.Caregiver.User.Address,
+                    cp.Caregiver.User.City, cp.Caregiver.User.ProfilePhotoUrl,
+                    cp.Caregiver.User.Role, cp.Caregiver.User.CreatedAt
+                }
+            }
+        }));
     }
 
     // =========================================================
@@ -326,7 +360,7 @@ public class CaregiverPatientController : ControllerBase
         var links = await _context.CaregiverPatients
             .Include(cp => cp.Caregiver)
                 .ThenInclude(c => c.User)
-            .Where(cp => cp.PatientId == patient.Id)
+            .Where(cp => cp.PatientId == patient.Id && cp.Status == "APPROVED")
             .OrderByDescending(cp => cp.IsPrimary)
             .ThenByDescending(cp => cp.CreatedAt)
             .ToListAsync();
@@ -403,24 +437,35 @@ public class CaregiverPatientController : ControllerBase
             return Forbid();
         }
 
-        var relationshipExists = await _context.CaregiverPatients
-            .AnyAsync(cp =>
-                cp.CaregiverId == caregiverId &&
-                cp.PatientId == patientId);
+        // Delete only the selected relationship and close its pending notification.
+        // Caregivers cannot erase rejected requests.
+        await using var transaction = await _context.Database.BeginTransactionAsync();
 
-        if (!relationshipExists)
+        var query = _context.CaregiverPatients.Where(cp =>
+            cp.CaregiverId == caregiverId && cp.PatientId == patientId);
+
+        if (role == "CAREGIVER")
         {
-            return NotFound("Relationship not found.");
+            query = query.Where(cp =>
+                cp.Status == "PENDING" || cp.Status == "APPROVED");
         }
 
-        var result = await _service
-            .UnlinkPatientAsync(caregiverId, patientId);
+        var requestId = await query.Select(cp => cp.Id).FirstOrDefaultAsync();
+        if (requestId <= 0)
+            return NotFound(new { message = "Cancellable relationship not found." });
 
-        if (!result)
-        {
-            return NotFound("Relationship not found.");
-        }
+        // Repeat the status predicate in the DELETE itself to prevent races.
+        var deleted = await query.Where(cp => cp.Id == requestId).ExecuteDeleteAsync();
+        if (deleted == 0)
+            return NotFound(new { message = "Cancellable relationship not found." });
 
+        await _context.Notifications
+            .Where(n => n.UserId == patient.UserId &&
+                n.CaregiverPatientId == requestId &&
+                n.Type == "CaregiverLinkRequest" && !n.IsRead)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(n => n.IsRead, true));
+
+        await transaction.CommitAsync();
         return Ok("Patient unlinked successfully.");
     }
 }
