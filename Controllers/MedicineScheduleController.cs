@@ -12,6 +12,7 @@ namespace MediCare.Controllers;
 [ApiController]
 [Route("api/medicineschedule")]
 [Authorize(Roles = "ADMIN,PATIENT,CAREGIVER")]
+[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 public class MedicineScheduleController : ControllerBase
 {
     private readonly IMedicineScheduleService _service;
@@ -44,7 +45,7 @@ public class MedicineScheduleController : ControllerBase
         var userId = GetCurrentUserId();
         var role = GetCurrentRole();
 
-        if (userId <= 0 && role != "ADMIN")
+        if (userId <= 0 || patientId <= 0)
             return false;
 
         // ADMIN can access all patients
@@ -63,10 +64,10 @@ public class MedicineScheduleController : ControllerBase
                     p.UserId == userId);
         }
 
-        // CAREGIVER can access only linked patients
+        // CAREGIVER can access only approved patients
         if (role == "CAREGIVER")
         {
-            var caregiver = await _context.Caregivers
+            var caregiver = await _context.Caregivers.AsNoTracking()
                 .FirstOrDefaultAsync(c => c.UserId == userId);
 
             if (caregiver == null)
@@ -75,10 +76,80 @@ public class MedicineScheduleController : ControllerBase
             return await _context.CaregiverPatients
                 .AnyAsync(cp =>
                     cp.CaregiverId == caregiver.Id &&
-                    cp.PatientId == patientId);
+                    cp.PatientId == patientId &&
+                    cp.Status == "APPROVED");
         }
 
         return false;
+    }
+
+    private static bool IsDailySchedule(MedicineSchedule schedule) =>
+        string.Equals(schedule.Frequency, "Daily", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsValidScheduleTime(TimeSpan time) =>
+        time >= TimeSpan.Zero && time < TimeSpan.FromDays(1);
+
+    // Lifecycle timestamps are UTC; scheduled occurrences still use
+    // the server's local scheduling timezone until B17 is completed.
+    private static bool IsEffectiveOccurrence(
+        MedicineSchedule schedule, DateTime occurrence)
+    {
+        if (!IsDailySchedule(schedule) || !IsValidScheduleTime(schedule.Time) ||
+            schedule.Medicine.IsDeleted ||
+            occurrence.TimeOfDay != schedule.Time ||
+            occurrence.Date < schedule.Medicine.StartDate.Date ||
+            occurrence.Date > schedule.Medicine.EndDate.Date ||
+            !schedule.EffectiveFrom.HasValue)
+            return false;
+
+        var wallTime = DateTime.SpecifyKind(occurrence, DateTimeKind.Unspecified);
+        if (TimeZoneInfo.Local.IsInvalidTime(wallTime) ||
+            TimeZoneInfo.Local.IsAmbiguousTime(wallTime))
+            return false;
+
+        var utc = TimeZoneInfo.ConvertTimeToUtc(wallTime, TimeZoneInfo.Local);
+        return utc >= schedule.EffectiveFrom.Value &&
+            (!schedule.EffectiveUntil.HasValue ||
+             utc < schedule.EffectiveUntil.Value) &&
+            (!schedule.IsRetired || schedule.EffectiveUntil.HasValue);
+    }
+
+    // Do not create or guess occurrences outside verified lifecycle bounds.
+    // New log creation is centralized in the medicine log service.
+    private async Task<MedicineLog?> GetOrCreateOccurrenceAsync(
+        MedicineSchedule schedule, DateTime occurrence, DateTime now)
+    {
+        var medicine = schedule.Medicine;
+        if (!IsEffectiveOccurrence(schedule, occurrence))
+            return null;
+
+        var exact = await _context.MedicineLogs.AsNoTracking()
+            .Where(l => l.ScheduleId == schedule.Id &&
+                l.OriginalScheduledTime == occurrence)
+            .Take(2).ToListAsync();
+
+        if (exact.Count > 1 || exact.Any(l =>
+            l.MedicineId != medicine.Id || l.PatientId != medicine.PatientId))
+            return null;
+
+        var hasLegacy = await _context.MedicineLogs.AsNoTracking().AnyAsync(l =>
+            (!l.ScheduleId.HasValue || !l.OriginalScheduledTime.HasValue) &&
+            (l.ScheduleId == schedule.Id || (!l.ScheduleId.HasValue &&
+                l.MedicineId == medicine.Id && l.PatientId == medicine.PatientId)) &&
+            (l.OriginalScheduledTime ?? l.ScheduledTime) == occurrence);
+
+        if (hasLegacy) return null;
+        if (exact.Count == 1) return exact[0];
+
+        return await _medicineLogService.AddAsync(new MedicineLog
+        {
+            MedicineId = medicine.Id,
+            PatientId = medicine.PatientId,
+            ScheduleId = schedule.Id,
+            ScheduledTime = occurrence,
+            OriginalScheduledTime = occurrence,
+            Status = now >= occurrence.AddMinutes(15) ? "Missed" : "Pending"
+        });
     }
 
     // GET: api/medicineschedule/today
@@ -88,15 +159,20 @@ public class MedicineScheduleController : ControllerBase
         var role = GetCurrentRole();
         var userId = GetCurrentUserId();
 
-        if (userId <= 0 && role != "ADMIN")
+        if (userId <= 0)
             return Unauthorized();
+
+        if (patientId.HasValue && patientId.Value <= 0)
+            return BadRequest("A valid patient ID is required.");
 
         int targetPatientId = 0;
 
         if (role == "PATIENT")
         {
-            var patient = await _context.Patients.FirstOrDefaultAsync(p => p.UserId == userId);
+            var patient = await _context.Patients.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == userId);
             if (patient == null) return NotFound("Patient profile not found.");
+            if (patientId.HasValue && patientId.Value != patient.Id)
+                return Forbid();
             targetPatientId = patient.Id;
         }
         else if (role == "CAREGIVER")
@@ -107,14 +183,17 @@ public class MedicineScheduleController : ControllerBase
             if (patientId.HasValue && patientId.Value > 0)
             {
                 var isLinked = await _context.CaregiverPatients
-                    .AnyAsync(cp => cp.CaregiverId == caregiver.Id && cp.PatientId == patientId.Value);
+                    .AnyAsync(cp => cp.CaregiverId == caregiver.Id && cp.PatientId == patientId.Value &&
+                        cp.Status == "APPROVED");
                 if (!isLinked) return Forbid();
                 targetPatientId = patientId.Value;
             }
             else
             {
                 var firstLinked = await _context.CaregiverPatients
-                    .Where(cp => cp.CaregiverId == caregiver.Id)
+                    .Where(cp => cp.CaregiverId == caregiver.Id &&
+                        cp.Status == "APPROVED")
+                    .OrderBy(cp => cp.PatientId)
                     .Select(cp => cp.PatientId)
                     .FirstOrDefaultAsync();
                 targetPatientId = firstLinked;
@@ -133,32 +212,25 @@ public class MedicineScheduleController : ControllerBase
             }
         }
 
+        else
+        {
+            return Forbid();
+        }
+
         if (targetPatientId <= 0)
         {
             return Ok(new List<object>());
         }
 
-        // Auto mark overdue logs as missed
+        if (!await CanAccessPatientAsync(targetPatientId))
+            return Forbid();
+
+        // Read-only GET: the worker owns persistent overdue transitions.
         var now = DateTime.Now;
         var today = now.Date;
 
-        var overdueLogs = await _context.MedicineLogs
-            .Where(l => l.PatientId == targetPatientId &&
-                        (l.Status == "Pending" || l.Status == "Snoozed") &&
-                        l.ScheduledTime.AddMinutes(15) <= now)
-            .ToListAsync();
-
-        if (overdueLogs.Any())
-        {
-            foreach (var ol in overdueLogs)
-            {
-                ol.Status = "Missed";
-            }
-            await _context.SaveChangesAsync();
-        }
-
         // Fetch patient medicines and schedules (excluding soft-deleted)
-        var schedules = await _context.MedicineSchedules
+        var schedules = await _context.MedicineSchedules.AsNoTracking()
             .Include(s => s.Medicine)
             .Where(s => !s.Medicine.IsDeleted &&
                         s.Medicine.PatientId == targetPatientId &&
@@ -168,25 +240,44 @@ public class MedicineScheduleController : ControllerBase
             .ToListAsync();
 
         // Fetch today's logs for this patient
-        var todayLogs = await _context.MedicineLogs
-            .Where(l => l.PatientId == targetPatientId &&
-                        (l.ScheduledTime.Date == today || (l.OriginalScheduledTime.HasValue && l.OriginalScheduledTime.Value.Date == today)))
+        var todayLogs = await _context.MedicineLogs.AsNoTracking()
+            .Where(l => (l.PatientId == targetPatientId ||
+                        (l.ScheduleId.HasValue && l.Schedule!.Medicine.PatientId == targetPatientId)) &&
+                        (l.OriginalScheduledTime ?? l.ScheduledTime).Date == today)
             .ToListAsync();
 
         var result = new List<object>();
 
         foreach (var s in schedules)
         {
-            var scheduledDateTime = today.Add(s.Time);
+            if (!IsValidScheduleTime(s.Time))
+                continue;
 
-            // Match log for this schedule occurrence
-            var log = todayLogs.FirstOrDefault(l =>
-                (l.ScheduleId.HasValue && l.ScheduleId.Value == s.Id) ||
-                (l.MedicineId == s.MedicineId &&
-                ((l.OriginalScheduledTime.HasValue && l.OriginalScheduledTime.Value == scheduledDateTime) ||
-                 l.ScheduledTime == scheduledDateTime ||
-                 (l.Status == "Snoozed" && l.OriginalScheduledTime.HasValue && l.OriginalScheduledTime.Value == scheduledDateTime) ||
-                 (Math.Abs((l.ScheduledTime - scheduledDateTime).TotalMinutes) < 1))));
+            var scheduledDateTime = today.Add(s.Time);
+            if (!IsEffectiveOccurrence(s, scheduledDateTime))
+                continue;
+
+            var exact = todayLogs.Where(l =>
+                l.ScheduleId == s.Id && l.OriginalScheduledTime == scheduledDateTime)
+                .Take(2).ToList();
+
+            if (exact.Count > 1 || exact.Any(l =>
+                l.MedicineId != s.MedicineId || l.PatientId != targetPatientId))
+                continue;
+
+            // Never guess incomplete identities, even alongside an exact match.
+            if (todayLogs.Any(l =>
+                (!l.ScheduleId.HasValue || !l.OriginalScheduledTime.HasValue) &&
+                (l.ScheduleId == s.Id || (!l.ScheduleId.HasValue &&
+                    l.MedicineId == s.MedicineId && l.PatientId == targetPatientId)) &&
+                (l.OriginalScheduledTime ?? l.ScheduledTime) == scheduledDateTime))
+                continue;
+
+            var log = exact.SingleOrDefault();
+            // Cancelled occurrences belong to history, not the active dose list.
+            if (log != null && log.Status != "Pending" && log.Status != "Snoozed" &&
+                log.Status != "Taken" && log.Status != "Missed")
+                continue;
 
             string computedStatus = "Upcoming";
             DateTime displayScheduledTime = scheduledDateTime;
@@ -211,11 +302,12 @@ public class MedicineScheduleController : ControllerBase
                 }
                 else if (log.Status == "Snoozed")
                 {
-                    computedStatus = "Snoozed";
+                    computedStatus = now >= log.ScheduledTime.AddMinutes(15)
+                        ? "Missed" : "Snoozed";
                 }
                 else
                 {
-                    if (now > log.ScheduledTime.AddMinutes(15))
+                    if (now >= log.ScheduledTime.AddMinutes(15))
                         computedStatus = "Missed";
                     else
                         computedStatus = "Upcoming";
@@ -223,7 +315,7 @@ public class MedicineScheduleController : ControllerBase
             }
             else
             {
-                if (now > scheduledDateTime.AddMinutes(15))
+                if (now >= scheduledDateTime.AddMinutes(15))
                 {
                     computedStatus = "Missed";
                 }
@@ -233,8 +325,16 @@ public class MedicineScheduleController : ControllerBase
                 }
             }
 
-            bool canTake = computedStatus != "Taken" && computedStatus != "Missed";
-            bool canSnooze = computedStatus != "Taken" && computedStatus != "Missed" && snoozeCount < 2 && (now <= (log != null ? log.ScheduledTime.AddMinutes(15) : scheduledDateTime.AddMinutes(15)));
+            bool hasUsableIdentity = log == null ||
+                (log.ScheduleId == s.Id &&
+                 log.OriginalScheduledTime == scheduledDateTime);
+            bool isActionable = hasUsableIdentity &&
+                (log == null || log.Status == "Pending" || log.Status == "Snoozed") &&
+                computedStatus != "Missed" &&
+                now >= scheduledDateTime;
+            bool canTake = isActionable;
+            bool canSnooze = isActionable && snoozeCount < 2 &&
+                now >= displayScheduledTime && now < displayScheduledTime.AddMinutes(15);
 
             result.Add(new
             {
@@ -244,6 +344,7 @@ public class MedicineScheduleController : ControllerBase
                 dosage = s.Medicine.Dosage,
                 dose = s.Medicine.Dose,
                 stock = s.Medicine.Stock,
+                version = s.Medicine.Version,
                 startDate = s.Medicine.StartDate,
                 endDate = s.Medicine.EndDate,
                 mealTiming = s.Medicine.MealTimeing,
@@ -264,77 +365,125 @@ public class MedicineScheduleController : ControllerBase
         return Ok(result);
     }
 
+    private Task<bool> IsCancelledOccurrenceAsync(MedicineSchedule schedule, DateTime occurrence)
+    {
+        return _context.MedicineLogs.AsNoTracking().AnyAsync(l =>
+            l.ScheduleId == schedule.Id && l.MedicineId == schedule.MedicineId &&
+            l.PatientId == schedule.Medicine.PatientId &&
+            l.OriginalScheduledTime == occurrence && l.Status == "Cancelled");
+    }
+
+    private IActionResult CancelledDoseConflict() => Conflict(new
+    {
+        message = "This medicine occurrence has been cancelled.",
+        status = "Cancelled"
+    });
+
     // POST: api/medicineschedule/{id}/take
     [HttpPost("{id}/take")]
     public async Task<IActionResult> TakeDose(int id)
     {
-        var schedule = await _context.MedicineSchedules
+        if (GetCurrentUserId() <= 0) return Unauthorized();
+        if (id <= 0) return BadRequest("A valid schedule ID is required.");
+        var schedule = await _context.MedicineSchedules.AsNoTracking()
             .Include(s => s.Medicine)
             .FirstOrDefaultAsync(s => s.Id == id);
 
         if (schedule == null)
             return NotFound("Schedule not found.");
 
-        if (schedule.Medicine.IsDeleted)
-            return BadRequest("Cannot record dose for a deleted medicine.");
-
         if (!await CanAccessPatientAsync(schedule.Medicine.PatientId))
             return Forbid();
 
-        var today = DateTime.Today;
-        var scheduledTime = today.Add(schedule.Time);
+        var now = DateTime.Now;
+        var today = now.Date;
+        if (!IsValidScheduleTime(schedule.Time))
+            return BadRequest(new { message = "Invalid schedule time." });
 
-        // Find existing log for today
-        var candidateLogs = await _context.MedicineLogs
-            .Where(l => l.MedicineId == schedule.MedicineId &&
-                        l.PatientId == schedule.Medicine.PatientId &&
-                        (l.ScheduledTime.Date == today || (l.OriginalScheduledTime.HasValue && l.OriginalScheduledTime.Value.Date == today)))
-            .ToListAsync();
+        var occurrence = today.Add(schedule.Time);
+        if (await IsCancelledOccurrenceAsync(schedule, occurrence))
+            return CancelledDoseConflict();
 
-        var log = candidateLogs.FirstOrDefault(l =>
-            (l.ScheduleId.HasValue && l.ScheduleId.Value == schedule.Id) ||
-            (l.OriginalScheduledTime.HasValue && l.OriginalScheduledTime.Value == scheduledTime) ||
-            l.ScheduledTime == scheduledTime ||
-            Math.Abs((l.ScheduledTime - scheduledTime).TotalMinutes) < 2);
+        if (schedule.Medicine.IsDeleted)
+            return BadRequest("Cannot record dose for a deleted medicine.");
+
+        if (!IsEffectiveOccurrence(schedule, occurrence))
+            return BadRequest(new { message = "No effective scheduled dose for today." });
+
+        if (now < occurrence)
+            return BadRequest(new { message = "The scheduled dose is not due yet." });
+
+        MedicineLog? log;
+        try
+        {
+            log = await GetOrCreateOccurrenceAsync(schedule, occurrence, now);
+        }
+        catch (ArgumentException ex)
+        {
+            if (await IsCancelledOccurrenceAsync(schedule, occurrence))
+                return CancelledDoseConflict();
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { message = "Dose changed. Refresh and try again." });
+        }
+        catch (InvalidOperationException ex)
+        {
+            if (await IsCancelledOccurrenceAsync(schedule, occurrence))
+                return CancelledDoseConflict();
+            return BadRequest(new { message = ex.Message });
+        }
 
         if (log == null)
-        {
-            log = new MedicineLog
-            {
-                MedicineId = schedule.MedicineId,
-                PatientId = schedule.Medicine.PatientId,
-                ScheduleId = schedule.Id,
-                ScheduledTime = scheduledTime,
-                OriginalScheduledTime = scheduledTime,
-                Status = "Pending",
-                MedicineName = schedule.Medicine.Name,
-                Dosage = schedule.Medicine.Dosage,
-                MealTiming = schedule.Medicine.MealTimeing
-            };
-            _context.MedicineLogs.Add(log);
-            await _context.SaveChangesAsync();
-        }
-        else if (!log.ScheduleId.HasValue)
-        {
-            log.ScheduleId = schedule.Id;
-            await _context.SaveChangesAsync();
-        }
+            return Conflict(new { message = "Dose identity could not be verified. Review medicine history before continuing." });
+
+        if (log.Status == "Cancelled")
+            return CancelledDoseConflict();
 
         if (log.Status == "Taken")
         {
-            return Ok(new { message = "Dose has already been marked as Taken.", log, stock = schedule.Medicine.Stock });
+            var current = await _context.Medicines.AsNoTracking()
+                .Where(m => m.Id == schedule.MedicineId)
+                .Select(m => new { m.Stock, m.Version })
+                .FirstOrDefaultAsync();
+            return Ok(new { message = "Dose has already been marked as Taken.",
+                log, stock = current?.Stock ?? 0, version = current?.Version });
         }
 
-        var updated = await _medicineLogService.MarkAsTakenAsync(log.Id);
+        MedicineLog? updated;
+        try
+        {
+            updated = await _medicineLogService.MarkAsTakenAsync(log.Id);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { message = "Dose changed. Refresh and try again." });
+        }
+        catch (ArgumentException ex)
+        {
+            if (await IsCancelledOccurrenceAsync(schedule, occurrence))
+                return CancelledDoseConflict();
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            if (await IsCancelledOccurrenceAsync(schedule, occurrence))
+                return CancelledDoseConflict();
+            return BadRequest(new { message = ex.Message });
+        }
+        if (updated == null) return NotFound("Medicine log not found.");
 
-        // Refresh stock
-        var currentMed = await _context.Medicines.FindAsync(schedule.MedicineId);
+        // Read actual database stock instead of returning a tracked stale value.
+        var currentMed = await _context.Medicines.AsNoTracking()
+            .FirstOrDefaultAsync(m => m.Id == schedule.MedicineId);
 
         return Ok(new
         {
             message = $"Dose of {schedule.Medicine.Name} marked as Taken.",
             log = updated,
-            stock = currentMed?.Stock ?? 0
+            stock = currentMed?.Stock ?? 0,
+            version = currentMed?.Version
         });
     }
 
@@ -342,61 +491,75 @@ public class MedicineScheduleController : ControllerBase
     [HttpPost("{id}/snooze")]
     public async Task<IActionResult> SnoozeDose(int id, [FromQuery] int minutes = 15)
     {
-        var schedule = await _context.MedicineSchedules
+        if (GetCurrentUserId() <= 0) return Unauthorized();
+        if (id <= 0) return BadRequest("A valid schedule ID is required.");
+        if (minutes < 1 || minutes > 15)
+            return BadRequest(new { message = "Snooze duration must be between 1 and 15 minutes." });
+
+        var schedule = await _context.MedicineSchedules.AsNoTracking()
             .Include(s => s.Medicine)
             .FirstOrDefaultAsync(s => s.Id == id);
 
         if (schedule == null)
             return NotFound("Schedule not found.");
 
-        if (schedule.Medicine.IsDeleted)
-            return BadRequest("Cannot snooze dose for a deleted medicine.");
-
         if (!await CanAccessPatientAsync(schedule.Medicine.PatientId))
             return Forbid();
 
-        var today = DateTime.Today;
-        var scheduledTime = today.Add(schedule.Time);
+        var now = DateTime.Now;
+        var today = now.Date;
+        if (!IsValidScheduleTime(schedule.Time))
+            return BadRequest(new { message = "Invalid schedule time." });
 
-        // Find existing log for today
-        var candidateLogs = await _context.MedicineLogs
-            .Where(l => l.MedicineId == schedule.MedicineId &&
-                        l.PatientId == schedule.Medicine.PatientId &&
-                        (l.ScheduledTime.Date == today || (l.OriginalScheduledTime.HasValue && l.OriginalScheduledTime.Value.Date == today)))
-            .ToListAsync();
+        var occurrence = today.Add(schedule.Time);
+        if (await IsCancelledOccurrenceAsync(schedule, occurrence))
+            return CancelledDoseConflict();
 
-        var log = candidateLogs.FirstOrDefault(l =>
-            (l.ScheduleId.HasValue && l.ScheduleId.Value == schedule.Id) ||
-            (l.OriginalScheduledTime.HasValue && l.OriginalScheduledTime.Value == scheduledTime) ||
-            l.ScheduledTime == scheduledTime ||
-            Math.Abs((l.ScheduledTime - scheduledTime).TotalMinutes) < 2);
+        if (schedule.Medicine.IsDeleted)
+            return BadRequest("Cannot snooze dose for a deleted medicine.");
+
+        if (!IsEffectiveOccurrence(schedule, occurrence))
+            return BadRequest(new { message = "No effective scheduled dose for today." });
+
+        if (now < occurrence)
+            return BadRequest(new { message = "The scheduled dose is not due yet." });
+
+        MedicineLog? log;
+        try
+        {
+            log = await GetOrCreateOccurrenceAsync(schedule, occurrence, now);
+        }
+        catch (ArgumentException ex)
+        {
+            if (await IsCancelledOccurrenceAsync(schedule, occurrence))
+                return CancelledDoseConflict();
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { message = "Dose changed. Refresh and try again." });
+        }
+        catch (InvalidOperationException ex)
+        {
+            if (await IsCancelledOccurrenceAsync(schedule, occurrence))
+                return CancelledDoseConflict();
+            return BadRequest(new { message = ex.Message });
+        }
 
         if (log == null)
-        {
-            log = new MedicineLog
-            {
-                MedicineId = schedule.MedicineId,
-                PatientId = schedule.Medicine.PatientId,
-                ScheduleId = schedule.Id,
-                ScheduledTime = scheduledTime,
-                OriginalScheduledTime = scheduledTime,
-                Status = "Pending",
-                MedicineName = schedule.Medicine.Name,
-                Dosage = schedule.Medicine.Dosage,
-                MealTiming = schedule.Medicine.MealTimeing
-            };
-            _context.MedicineLogs.Add(log);
-            await _context.SaveChangesAsync();
-        }
-        else if (!log.ScheduleId.HasValue)
-        {
-            log.ScheduleId = schedule.Id;
-            await _context.SaveChangesAsync();
-        }
+            return Conflict(new { message = "Dose identity could not be verified. Review medicine history before continuing." });
+
+        if (log.Status == "Cancelled")
+            return CancelledDoseConflict();
+
+        if ((log.Status != "Pending" && log.Status != "Snoozed") ||
+            log.SnoozeCount >= 2 || now >= log.ScheduledTime.AddMinutes(15))
+            return BadRequest(new { message = "This dose cannot be snoozed." });
 
         try
         {
             var updated = await _medicineLogService.SnoozeAsync(log.Id, minutes);
+            if (updated == null) return NotFound("Medicine log not found.");
             return Ok(new
             {
                 message = $"Dose of {schedule.Medicine.Name} snoozed by {minutes} minutes.",
@@ -405,8 +568,20 @@ public class MedicineScheduleController : ControllerBase
                 snoozeCount = updated?.SnoozeCount
             });
         }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { message = "Dose changed. Refresh and try again." });
+        }
+        catch (ArgumentException ex)
+        {
+            if (await IsCancelledOccurrenceAsync(schedule, occurrence))
+                return CancelledDoseConflict();
+            return BadRequest(new { message = ex.Message });
+        }
         catch (InvalidOperationException ex)
         {
+            if (await IsCancelledOccurrenceAsync(schedule, occurrence))
+                return CancelledDoseConflict();
             return BadRequest(new { message = ex.Message });
         }
     }
@@ -418,14 +593,14 @@ public class MedicineScheduleController : ControllerBase
         var role = GetCurrentRole();
         var userId = GetCurrentUserId();
 
-        if (userId <= 0 && role != "ADMIN")
+        if (userId <= 0)
             return Unauthorized();
 
         if (role == "ADMIN")
         {
-            var allSchedules = await _context.MedicineSchedules
+            var allSchedules = await _context.MedicineSchedules.AsNoTracking()
                 .Include(s => s.Medicine)
-                .Where(s => !s.Medicine.IsDeleted)
+                .Where(s => !s.IsRetired && !s.Medicine.IsDeleted)
                 .ToListAsync();
 
             return Ok(allSchedules);
@@ -433,15 +608,15 @@ public class MedicineScheduleController : ControllerBase
 
         if (role == "PATIENT")
         {
-            var patient = await _context.Patients
+            var patient = await _context.Patients.AsNoTracking()
                 .FirstOrDefaultAsync(p => p.UserId == userId);
 
             if (patient == null)
                 return NotFound("Patient profile not found.");
 
-            var schedules = await _context.MedicineSchedules
+            var schedules = await _context.MedicineSchedules.AsNoTracking()
                 .Include(s => s.Medicine)
-                .Where(s => !s.Medicine.IsDeleted && s.Medicine.PatientId == patient.Id)
+                .Where(s => !s.IsRetired && !s.Medicine.IsDeleted && s.Medicine.PatientId == patient.Id)
                 .ToListAsync();
 
             return Ok(schedules);
@@ -449,18 +624,19 @@ public class MedicineScheduleController : ControllerBase
 
         if (role == "CAREGIVER")
         {
-            var caregiver = await _context.Caregivers
+            var caregiver = await _context.Caregivers.AsNoTracking()
                 .FirstOrDefaultAsync(c => c.UserId == userId);
 
             if (caregiver == null)
                 return NotFound("Caregiver profile not found.");
 
-            var schedules = await _context.MedicineSchedules
+            var schedules = await _context.MedicineSchedules.AsNoTracking()
                 .Include(s => s.Medicine)
-                .Where(s => !s.Medicine.IsDeleted &&
+                .Where(s => !s.IsRetired && !s.Medicine.IsDeleted &&
                     _context.CaregiverPatients.Any(cp =>
                         cp.CaregiverId == caregiver.Id &&
-                        cp.PatientId == s.Medicine.PatientId))
+                        cp.PatientId == s.Medicine.PatientId &&
+                        cp.Status == "APPROVED"))
                 .ToListAsync();
 
             return Ok(schedules);
@@ -473,11 +649,14 @@ public class MedicineScheduleController : ControllerBase
     [HttpGet("{id}")]
     public async Task<IActionResult> GetById(int id)
     {
-        var schedule = await _context.MedicineSchedules
+        if (GetCurrentUserId() <= 0) return Unauthorized();
+        if (id <= 0) return BadRequest("A valid schedule ID is required.");
+
+        var schedule = await _context.MedicineSchedules.AsNoTracking()
             .Include(s => s.Medicine)
             .FirstOrDefaultAsync(s => s.Id == id);
 
-        if (schedule == null || schedule.Medicine.IsDeleted)
+        if (schedule == null || schedule.IsRetired || schedule.Medicine.IsDeleted)
             return NotFound("Schedule not found.");
 
         if (!await CanAccessPatientAsync(schedule.Medicine.PatientId))
@@ -490,7 +669,14 @@ public class MedicineScheduleController : ControllerBase
     [HttpPost]
     public async Task<IActionResult> Add(MedicineScheduleDto dto)
     {
-        var medicine = await _context.Medicines
+        if (GetCurrentUserId() <= 0) return Unauthorized();
+        if (dto == null) return BadRequest("Schedule details are required.");
+        if (dto.MedicineId <= 0) return BadRequest("A valid MedicineId is required.");
+
+        if (!IsValidScheduleTime(dto.Time))
+            return BadRequest("Schedule time must be within one day.");
+
+        var medicine = await _context.Medicines.AsNoTracking()
             .FirstOrDefaultAsync(m => m.Id == dto.MedicineId);
 
         if (medicine == null || medicine.IsDeleted)
@@ -504,6 +690,10 @@ public class MedicineScheduleController : ControllerBase
             var schedule = await _service.AddAsync(dto);
             return Ok(schedule);
         }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { message = "Schedule changed or conflicts with another schedule. Refresh and try again." });
+        }
         catch (ArgumentException ex)
         {
             return BadRequest(ex.Message);
@@ -516,7 +706,11 @@ public class MedicineScheduleController : ControllerBase
         int id,
         MedicineScheduleDto dto)
     {
-        var existingSchedule = await _context.MedicineSchedules
+        if (GetCurrentUserId() <= 0) return Unauthorized();
+        if (id <= 0) return BadRequest("A valid schedule ID is required.");
+        if (dto == null) return BadRequest("Schedule details are required.");
+
+        var existingSchedule = await _context.MedicineSchedules.AsNoTracking()
             .Include(s => s.Medicine)
             .FirstOrDefaultAsync(s => s.Id == id);
 
@@ -527,8 +721,18 @@ public class MedicineScheduleController : ControllerBase
         if (!await CanAccessPatientAsync(existingSchedule.Medicine.PatientId))
             return Forbid();
 
+        if (existingSchedule.IsRetired)
+            return Conflict(new { message = "Schedule already retired or replaced. Refresh and try again." });
+
+        if (!IsValidScheduleTime(dto.Time))
+            return BadRequest("Schedule time must be within one day.");
+
+        // A schedule identity belongs to its original medicine and patient.
+        if (dto.MedicineId != existingSchedule.MedicineId)
+            return BadRequest("A schedule cannot be moved to another medicine. Create a new schedule instead.");
+
         // Check new medicine
-        var newMedicine = await _context.Medicines
+        var newMedicine = await _context.Medicines.AsNoTracking()
             .FirstOrDefaultAsync(m => m.Id == dto.MedicineId);
 
         if (newMedicine == null || newMedicine.IsDeleted)
@@ -547,6 +751,10 @@ public class MedicineScheduleController : ControllerBase
 
             return Ok(schedule);
         }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { message = "Schedule changed or conflicts with another schedule. Refresh and try again." });
+        }
         catch (ArgumentException ex)
         {
             return BadRequest(ex.Message);
@@ -557,7 +765,10 @@ public class MedicineScheduleController : ControllerBase
     [HttpDelete("{id}")]
     public async Task<IActionResult> Delete(int id)
     {
-        var schedule = await _context.MedicineSchedules
+        if (GetCurrentUserId() <= 0) return Unauthorized();
+        if (id <= 0) return BadRequest("A valid schedule ID is required.");
+
+        var schedule = await _context.MedicineSchedules.AsNoTracking()
             .Include(s => s.Medicine)
             .FirstOrDefaultAsync(s => s.Id == id);
 
@@ -567,11 +778,25 @@ public class MedicineScheduleController : ControllerBase
         if (!await CanAccessPatientAsync(schedule.Medicine.PatientId))
             return Forbid();
 
-        var deleted = await _service.DeleteAsync(id);
+        if (schedule.IsRetired)
+            return Conflict(new { message = "Schedule already retired or replaced. Refresh and try again." });
 
-        if (!deleted)
-            return NotFound("Schedule not found.");
+        try
+        {
+            var deleted = await _service.DeleteAsync(id);
+            if (!deleted)
+                return Conflict(new { message = "Schedule is no longer active. Refresh and try again." });
 
-        return Ok("Schedule deleted successfully.");
+            // Keep the existing string response for frontend compatibility.
+            return Ok("Schedule deleted successfully.");
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { message = "Schedule changed. Refresh and try again." });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(ex.Message);
+        }
     }
 }
