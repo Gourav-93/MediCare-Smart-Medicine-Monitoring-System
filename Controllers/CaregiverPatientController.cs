@@ -2,6 +2,8 @@ using System.Security.Claims;
 using MediCare.Data;
 using MediCare.DTOs;
 using MediCare.Services.Interfaces;
+using MediCare.Services;
+using MediCare.Models;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -16,13 +18,19 @@ public class CaregiverPatientController : ControllerBase
 {
     private readonly ICaregiverPatientService _service;
     private readonly AppDbContext _context;
+    private readonly IRealtimeEventPublisher _realtime;
+    private readonly TimeProvider _timeProvider;
 
     public CaregiverPatientController(
         ICaregiverPatientService service,
-        AppDbContext context)
+        AppDbContext context,
+        IRealtimeEventPublisher realtime,
+        TimeProvider timeProvider)
     {
         _service = service;
         _context = context;
+        _realtime = realtime;
+        _timeProvider = timeProvider;
     }
 
     private int GetCurrentUserId()
@@ -159,19 +167,22 @@ public class CaregiverPatientController : ControllerBase
 
     [HttpPost("requests/{requestId:int}/approve")]
     [Authorize(Roles = "PATIENT")]
-    public async Task<IActionResult> ApproveRequest(int requestId)
+    public async Task<IActionResult> ApproveRequest(
+        int requestId, [FromBody] CaregiverApprovalDto dto)
     {
-        return await ProcessRequestAsync(requestId, true);
+        if (dto == null) return BadRequest(new { message = "Permissions are required." });
+        return await ProcessRequestAsync(requestId, true, dto);
     }
 
     [HttpPost("requests/{requestId:int}/reject")]
     [Authorize(Roles = "PATIENT")]
     public async Task<IActionResult> RejectRequest(int requestId)
     {
-        return await ProcessRequestAsync(requestId, false);
+        return await ProcessRequestAsync(requestId, false, null);
     }
 
-    private async Task<IActionResult> ProcessRequestAsync(int requestId, bool approve)
+    private async Task<IActionResult> ProcessRequestAsync(
+        int requestId, bool approve, CaregiverApprovalDto? approval)
     {
         if (requestId <= 0) return BadRequest(new { message = "Invalid request ID." });
         var userId = GetCurrentUserId();
@@ -181,18 +192,153 @@ public class CaregiverPatientController : ControllerBase
             .Where(p => p.UserId == userId).Select(p => p.Id).FirstOrDefaultAsync();
         if (patientId <= 0) return Forbid();
 
+        var caregiverUserId = await _context.CaregiverPatients
+            .Where(link => link.Id == requestId && link.PatientId == patientId &&
+                link.Status == "PENDING")
+            .Select(link => link.Caregiver.UserId).FirstOrDefaultAsync();
+
+        CaregiverPermission permissions = CaregiverPermission.None;
+        if (approve)
+        {
+            try
+            {
+                permissions = CaregiverPermissionPolicy.Parse(approval?.Permissions);
+                if (permissions == CaregiverPermission.None)
+                    return BadRequest(new { message = "Select at least one caregiver permission." });
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
         var updated = approve
-            ? await _service.ApproveRequestAsync(requestId, patientId)
+            ? await _service.ApproveRequestAsync(requestId, patientId,
+                permissions, userId, HttpContext.TraceIdentifier)
             : await _service.RejectRequestAsync(requestId, patientId);
 
         if (!updated)
             return NotFound(new { message = "Pending request not found." });
 
+        var eventType = approve ? "caregiver.approved" : "caregiver.rejected";
+        await _realtime.PublishToPatientAsync(patientId, eventType,
+            new { requestId, patientId, status = approve ? "APPROVED" : "REJECTED" });
+        if (caregiverUserId > 0)
+            await _realtime.PublishToUserAsync(caregiverUserId, eventType,
+                new { requestId, patientId, status = approve ? "APPROVED" : "REJECTED" });
+
         return Ok(new
         {
             message = approve ? "Request approved." : "Request rejected.",
-            status = approve ? "APPROVED" : "REJECTED"
+            status = approve ? "APPROVED" : "REJECTED",
+            permissions = approve ? CaregiverPermissionPolicy.Names(permissions) : []
         });
+    }
+
+    [HttpGet("relationships/{id:int}/permissions")]
+    [Authorize(Roles = "PATIENT,CAREGIVER")]
+    public async Task<IActionResult> GetPermissions(int id)
+    {
+        var userId = GetCurrentUserId();
+        if (userId <= 0 || id <= 0) return Unauthorized();
+        var role = GetCurrentRole();
+        var link = await _context.CaregiverPatients.AsNoTracking()
+            .Where(item => item.Id == id && item.Status == "APPROVED" &&
+                (role == "PATIENT" ? item.Patient.UserId == userId :
+                    role == "CAREGIVER" && item.Caregiver.UserId == userId))
+            .Select(item => new
+            {
+                item.Id, item.PatientId, item.CaregiverId,
+                item.Permissions, item.PermissionVersion
+            }).FirstOrDefaultAsync();
+        if (link == null) return NotFound();
+        return Ok(new
+        {
+            link.Id, link.PatientId, link.CaregiverId,
+            permissions = CaregiverPermissionPolicy.Names(link.Permissions),
+            version = link.PermissionVersion
+        });
+    }
+
+    [HttpPut("relationships/{id:int}/permissions")]
+    [Authorize(Roles = "PATIENT")]
+    public async Task<IActionResult> UpdatePermissions(
+        int id, CaregiverPermissionUpdateDto dto)
+    {
+        var userId = GetCurrentUserId();
+        if (userId <= 0 || id <= 0) return Unauthorized();
+        CaregiverPermission permissions;
+        try { permissions = CaregiverPermissionPolicy.Parse(dto.Permissions); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        if (permissions == CaregiverPermission.None)
+            return BadRequest(new { message = "Select at least one caregiver permission." });
+
+        await using var transaction = await _context.Database.BeginTransactionAsync();
+        var current = await _context.CaregiverPatients.AsNoTracking()
+            .Where(link => link.Id == id && link.Patient.UserId == userId &&
+                link.Status == "APPROVED")
+            .Select(link => new
+            {
+                link.Id, link.PatientId, link.CaregiverId, link.Caregiver.UserId,
+                link.Permissions, link.PermissionVersion
+            }).FirstOrDefaultAsync();
+        if (current == null) return NotFound();
+        if (current.PermissionVersion != dto.Version)
+            return Conflict(new { message = "Permissions changed. Refresh and review before saving." });
+
+        var changed = await _context.CaregiverPatients.Where(link =>
+                link.Id == id && link.PatientId == current.PatientId &&
+                link.Status == "APPROVED" && link.PermissionVersion == dto.Version)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(link => link.Permissions, permissions)
+                .SetProperty(link => link.PermissionVersion, link => link.PermissionVersion + 1));
+        if (changed != 1)
+            return Conflict(new { message = "Permissions changed. Refresh and review before saving." });
+
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        _context.CaregiverPermissionAudits.Add(new CaregiverPermissionAudit
+        {
+            CaregiverPatientId = id,
+            ActorUserId = userId,
+            PatientId = current.PatientId,
+            CaregiverId = current.CaregiverId,
+            PreviousPermissions = (long)current.Permissions,
+            UpdatedPermissions = (long)permissions,
+            Action = "PermissionsUpdated",
+            OccurredAtUtc = now,
+            CorrelationId = HttpContext.TraceIdentifier
+        });
+        await _context.SaveChangesAsync();
+        await transaction.CommitAsync();
+
+        var data = new { relationshipId = id, current.PatientId,
+            permissions = CaregiverPermissionPolicy.Names(permissions),
+            version = dto.Version + 1 };
+        await _realtime.PublishToUserAsync(current.UserId, "caregiver.permissions-changed", data);
+        await _realtime.PublishToUserAsync(userId, "caregiver.permissions-changed", data);
+        return Ok(data);
+    }
+
+    [HttpGet("relationships/{id:int}/permission-history")]
+    [Authorize(Roles = "PATIENT")]
+    public async Task<IActionResult> GetPermissionHistory(int id)
+    {
+        var userId = GetCurrentUserId();
+        if (userId <= 0 || id <= 0) return Unauthorized();
+        var owns = await _context.CaregiverPatients.AnyAsync(link =>
+            link.Id == id && link.Patient.UserId == userId);
+        if (!owns) return NotFound();
+        var history = await _context.CaregiverPermissionAudits.AsNoTracking()
+            .Where(item => item.CaregiverPatientId == id)
+            .OrderByDescending(item => item.OccurredAtUtc)
+            .Select(item => new
+            {
+                item.Id, item.ActorUserId, item.Action, item.OccurredAtUtc,
+                previousPermissions = item.PreviousPermissions,
+                updatedPermissions = item.UpdatedPermissions,
+                item.CorrelationId
+            }).ToListAsync();
+        return Ok(history);
     }
 
     [HttpGet("caregiver/{caregiverId}")]
@@ -466,6 +612,10 @@ public class CaregiverPatientController : ControllerBase
             .ExecuteUpdateAsync(setters => setters.SetProperty(n => n.IsRead, true));
 
         await transaction.CommitAsync();
+        await _realtime.PublishToUserAsync(caregiver.UserId, "caregiver.revoked",
+            new { requestId, patientId });
+        await _realtime.PublishToUserAsync(patient.UserId, "caregiver.revoked",
+            new { requestId, patientId });
         return Ok("Patient unlinked successfully.");
     }
 }
