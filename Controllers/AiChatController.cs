@@ -3,6 +3,7 @@ using mediCare.DTOs;
 using MediCare.Services.Interfaces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace MediCare.Controllers;
 
@@ -31,7 +32,10 @@ public class AiChatController : ControllerBase
 
     // POST: api/chat/ask
     [HttpPost("ask")]
-    public async Task<IActionResult> AskAi([FromBody] ChatRequestDto request)
+    [EnableRateLimiting("AiPolicy")]
+    public async Task<IActionResult> AskAi(
+        [FromBody] ChatRequestDto request,
+        CancellationToken cancellationToken)
     {
         if (request == null || string.IsNullOrWhiteSpace(request.Message))
         {
@@ -46,7 +50,8 @@ public class AiChatController : ControllerBase
 
         var role = GetCurrentRole();
 
-        var response = await _aiChatService.ProcessQueryAsync(userId, role, request);
+        var response = await _aiChatService.ProcessQueryAsync(
+            userId, role, request, cancellationToken);
         return Ok(response);
     }
 }
