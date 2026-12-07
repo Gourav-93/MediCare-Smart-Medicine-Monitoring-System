@@ -6,6 +6,7 @@ using MediCare.Data;
 using MediCare.DTOs;
 using MediCare.Models;
 using MediCare.Services.Interfaces;
+using MediCare.Infrastructure;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
@@ -24,17 +25,27 @@ public class AuthController : ControllerBase
     private readonly IEmailService _emailService;
     private readonly ILogger<AuthController> _logger;
     private readonly PasswordHasher<User> _passwordHasher;
+    private readonly TimeProvider _timeProvider;
+    private readonly IRealtimeEventPublisher _realtime;
+
+    private const string RefreshCookie = "medicare.refresh";
+    private const string CsrfCookie = "medicare.csrf";
+    private const int AbsoluteSessionLifetimeDays = 90;
 
     public AuthController(
         AppDbContext context,
         IJwtService jwtService,
         IEmailService emailService,
-        ILogger<AuthController> logger)
+        ILogger<AuthController> logger,
+        TimeProvider timeProvider,
+        IRealtimeEventPublisher realtime)
     {
         _context = context;
         _jwtService = jwtService;
         _emailService = emailService;
         _logger = logger;
+        _timeProvider = timeProvider;
+        _realtime = realtime;
         _passwordHasher = new PasswordHasher<User>();
     }
 
@@ -77,6 +88,23 @@ public class AuthController : ControllerBase
             return BadRequest(new { message = "Only PATIENT or CAREGIVER registration is allowed." });
         }
 
+        var timeZoneId = string.IsNullOrWhiteSpace(dto.TimeZoneId)
+            ? "UTC"
+            : dto.TimeZoneId.Trim();
+
+        try
+        {
+            _ = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+        }
+        catch (TimeZoneNotFoundException)
+        {
+            return BadRequest(new { message = "The supplied timezone is not supported." });
+        }
+        catch (InvalidTimeZoneException)
+        {
+            return BadRequest(new { message = "The supplied timezone is invalid." });
+        }
+
         var user = new User
         {
             Name = dto.Name.Trim(),
@@ -98,8 +126,9 @@ public class AuthController : ControllerBase
             var patient = new Patient
             {
                 User = user,
-                DateOfBirth = DateTime.Today,
-                EmergencyContact = dto.PhoneNumber?.Trim() ?? string.Empty
+                DateOfBirth = null,
+                TimeZoneId = timeZoneId,
+                EmergencyContact = string.Empty
             };
             _context.Patients.Add(patient);
         }
@@ -129,11 +158,13 @@ public class AuthController : ControllerBase
             throw;
         }
 
+        var session = await CreateSessionAsync(user);
         var token = _jwtService.GenerateToken(
             user.Id,
             user.Email,
             user.Role,
-            user.TokenVersion
+            user.TokenVersion,
+            session.Id
         );
 
         return Ok(new
@@ -197,11 +228,13 @@ public class AuthController : ControllerBase
             }
         }
 
+        var session = await CreateSessionAsync(user);
         var token = _jwtService.GenerateToken(
             user.Id,
             user.Email,
             user.Role,
-            user.TokenVersion
+            user.TokenVersion,
+            session.Id
         );
 
         return Ok(new
@@ -282,6 +315,8 @@ public class AuthController : ControllerBase
         {
             return BadRequest(new { message = "Current password is incorrect." });
         }
+
+        await RevokeAllSessionsAsync(userId, "PasswordChanged");
 
         _logger.LogInformation("Password successfully changed for user {UserId}", user.Id);
 
@@ -397,6 +432,8 @@ The MediCare Health Team";
             return BadRequest(new { message = "Invalid or expired password reset token." });
         }
 
+        await RevokeAllSessionsAsync(user.Id, "PasswordReset");
+
         _logger.LogInformation("Password reset successfully for user {UserId}", user.Id);
 
         return Ok(new
@@ -404,6 +441,311 @@ The MediCare Health Team";
             message = "Password has been reset successfully. You can now log in with your new password."
         });
     }
+    [AllowAnonymous]
+    [HttpPost("refresh")]
+    [EnableRateLimiting("LoginPolicy")]
+    public async Task<IActionResult> RefreshSession()
+    {
+        var refreshToken = Request.Cookies[RefreshCookie];
+        var csrfCookie = Request.Cookies[CsrfCookie];
+        var csrfHeader = Request.Headers["X-CSRF-Token"].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(refreshToken) ||
+            string.IsNullOrWhiteSpace(csrfCookie) ||
+            string.IsNullOrWhiteSpace(csrfHeader) ||
+            !FixedTimeEquals(csrfCookie, csrfHeader))
+        {
+            ClearSessionCookies();
+            return Unauthorized(new { message = "Refresh session is unavailable." });
+        }
+
+        var refreshHash = HashToken(refreshToken);
+        var sessionId = await _context.UserSessions
+            .Where(item => item.RefreshTokenHash == refreshHash ||
+                item.PreviousRefreshTokenHash == refreshHash)
+            .Select(item => (Guid?)item.Id)
+            .FirstOrDefaultAsync();
+        sessionId ??= await _context.UserSessionRefreshTokens
+            .Where(token => token.TokenHash == refreshHash)
+            .Select(token => (Guid?)token.UserSessionId)
+            .FirstOrDefaultAsync();
+
+        if (!sessionId.HasValue)
+        {
+            ClearSessionCookies();
+            return Unauthorized(new { message = "Refresh session is unavailable." });
+        }
+
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        await using var transaction = await _context.Database
+            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted);
+        var session = await _context.UserSessions
+            .FromSqlInterpolated(
+                $"SELECT * FROM UserSessions WHERE Id = {sessionId.Value} FOR UPDATE")
+            .Include(item => item.User)
+            .SingleOrDefaultAsync();
+        if (session == null)
+        {
+            ClearSessionCookies();
+            return Unauthorized(new { message = "Refresh session is unavailable." });
+        }
+
+        var rotatedHashes = await _context.UserSessionRefreshTokens
+            .Where(token => token.UserSessionId == session.Id &&
+                token.ExpiresAtUtc > now)
+            .Select(token => token.TokenHash)
+            .ToListAsync();
+        var match = RefreshTokenReusePolicy.Classify(
+            refreshHash,
+            session.RefreshTokenHash,
+            rotatedHashes,
+            session.PreviousRefreshTokenHash);
+        if (match == RefreshTokenMatch.Reused)
+        {
+            await _context.UserSessions
+                .Where(item => item.UserId == session.UserId && item.RevokedAtUtc == null)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.RevokedAtUtc, now)
+                    .SetProperty(item => item.RevocationReason, "RefreshTokenReuse"));
+            await _context.Users
+                .Where(user => user.Id == session.UserId)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(user => user.TokenVersion, user => user.TokenVersion + 1));
+            await transaction.CommitAsync();
+            ClearSessionCookies();
+            _logger.LogWarning(
+                "Refresh-token reuse detected for user {UserId}; all sessions revoked.",
+                session.UserId);
+            return Unauthorized(new { message = "Session reuse was detected. Sign in again." });
+        }
+
+        var absoluteExpiry = session.CreatedAtUtc.AddDays(
+            AbsoluteSessionLifetimeDays);
+        if (match != RefreshTokenMatch.Current ||
+            session.RevokedAtUtc.HasValue || session.ExpiresAtUtc <= now ||
+            absoluteExpiry <= now ||
+            !FixedTimeEquals(session.CsrfTokenHash, HashToken(csrfHeader)))
+        {
+            ClearSessionCookies();
+            return Unauthorized(new { message = "Refresh session has expired or was revoked." });
+        }
+
+        var nextRefreshToken = NewToken();
+        var nextCsrfToken = NewToken();
+        _context.UserSessionRefreshTokens.Add(new UserSessionRefreshToken
+        {
+            UserSessionId = session.Id,
+            TokenHash = session.RefreshTokenHash,
+            RotatedAtUtc = now,
+            ExpiresAtUtc = absoluteExpiry
+        });
+        session.PreviousRefreshTokenHash = null;
+        session.RefreshTokenHash = HashToken(nextRefreshToken);
+        session.CsrfTokenHash = HashToken(nextCsrfToken);
+        session.LastSeenAtUtc = now;
+        session.ExpiresAtUtc = now.AddDays(30) < absoluteExpiry
+            ? now.AddDays(30)
+            : absoluteExpiry;
+        await _context.UserSessionRefreshTokens
+            .Where(token => token.ExpiresAtUtc <= now)
+            .ExecuteDeleteAsync();
+        await _context.SaveChangesAsync();
+        await transaction.CommitAsync();
+        SetSessionCookies(nextRefreshToken, nextCsrfToken, session.ExpiresAtUtc);
+
+        var accessToken = _jwtService.GenerateToken(
+            session.User.Id,
+            session.User.Email,
+            session.User.Role,
+            session.User.TokenVersion,
+            session.Id);
+
+        return Ok(new
+        {
+            token = accessToken,
+            userId = session.User.Id,
+            name = session.User.Name,
+            email = session.User.Email,
+            role = session.User.Role
+        });
+    }
+
+    [Authorize]
+    [HttpPost("logout")]
+    public async Task<IActionResult> Logout()
+    {
+        var sessionClaim = User.FindFirstValue("sid");
+        if (Guid.TryParse(sessionClaim, out var sessionId))
+        {
+            var now = _timeProvider.GetUtcNow().UtcDateTime;
+            await _context.UserSessions
+                .Where(session =>
+                    session.Id == sessionId &&
+                    session.UserId == GetCurrentUserId() &&
+                    session.RevokedAtUtc == null)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(session => session.RevokedAtUtc, now)
+                    .SetProperty(session => session.RevocationReason, "Logout"));
+        }
+
+        ClearSessionCookies();
+        return NoContent();
+    }
+
+    [Authorize]
+    [HttpPost("logout-all")]
+    public async Task<IActionResult> LogoutAll()
+    {
+        var userId = GetCurrentUserId();
+        if (userId <= 0)
+            return Unauthorized();
+
+        await RevokeAllSessionsAsync(userId, "LogoutAll");
+        await _context.Users
+            .Where(user => user.Id == userId)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(user => user.TokenVersion, user => user.TokenVersion + 1));
+        await _realtime.PublishToUserAsync(userId, "session.revoked",
+            new { reason = "LogoutAll" });
+        ClearSessionCookies();
+        return NoContent();
+    }
+
+    [Authorize]
+    [HttpGet("sessions")]
+    public async Task<IActionResult> GetSessions()
+    {
+        var userId = GetCurrentUserId();
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        var currentSession = User.FindFirstValue("sid");
+        var sessions = await _context.UserSessions
+            .AsNoTracking()
+            .Where(session =>
+                session.UserId == userId &&
+                session.RevokedAtUtc == null &&
+                session.ExpiresAtUtc > now)
+            .OrderByDescending(session => session.LastSeenAtUtc)
+            .Select(session => new
+            {
+                session.Id,
+                session.DeviceName,
+                session.CreatedAtUtc,
+                session.LastSeenAtUtc,
+                session.ExpiresAtUtc,
+                IsCurrent = currentSession == session.Id.ToString()
+            })
+            .ToListAsync();
+        return Ok(sessions);
+    }
+
+    [Authorize]
+    [HttpDelete("sessions/{sessionId:guid}")]
+    public async Task<IActionResult> RevokeSession(Guid sessionId)
+    {
+        var userId = GetCurrentUserId();
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        var updated = await _context.UserSessions
+            .Where(session =>
+                session.Id == sessionId &&
+                session.UserId == userId &&
+                session.RevokedAtUtc == null)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(session => session.RevokedAtUtc, now)
+                .SetProperty(session => session.RevocationReason, "UserRevoked"));
+        if (updated > 0)
+            await _realtime.PublishToUserAsync(userId, "session.revoked",
+                new { sessionId, reason = "UserRevoked" });
+        return updated == 0 ? NotFound() : NoContent();
+    }
+
+    private async Task<UserSession> CreateSessionAsync(User user)
+    {
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        var refreshToken = NewToken();
+        var csrfToken = NewToken();
+        var device = Request.Headers.UserAgent.ToString().Trim();
+        if (device.Length > 200)
+            device = device[..200];
+
+        var session = new UserSession
+        {
+            UserId = user.Id,
+            RefreshTokenHash = HashToken(refreshToken),
+            CsrfTokenHash = HashToken(csrfToken),
+            DeviceName = string.IsNullOrWhiteSpace(device) ? "Unknown device" : device,
+            CreatedAtUtc = now,
+            LastSeenAtUtc = now,
+            ExpiresAtUtc = now.AddDays(30)
+        };
+        _context.UserSessions.Add(session);
+        await _context.SaveChangesAsync();
+        SetSessionCookies(refreshToken, csrfToken, session.ExpiresAtUtc);
+        return session;
+    }
+
+    private async Task RevokeAllSessionsAsync(int userId, string reason)
+    {
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        await _context.UserSessions
+            .Where(session => session.UserId == userId && session.RevokedAtUtc == null)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(session => session.RevokedAtUtc, now)
+                .SetProperty(session => session.RevocationReason, reason));
+    }
+
+    private void SetSessionCookies(
+        string refreshToken,
+        string csrfToken,
+        DateTime expiresAtUtc)
+    {
+        var common = new CookieOptions
+        {
+            Secure = true,
+            SameSite = SameSiteMode.Strict,
+            Path = "/api/auth",
+            Expires = new DateTimeOffset(expiresAtUtc, TimeSpan.Zero),
+            IsEssential = true
+        };
+        Response.Cookies.Append(RefreshCookie, refreshToken, new CookieOptions
+        {
+            HttpOnly = true,
+            Secure = common.Secure,
+            SameSite = common.SameSite,
+            Path = common.Path,
+            Expires = common.Expires,
+            IsEssential = true
+        });
+        common.HttpOnly = false;
+        common.Path = "/";
+        Response.Cookies.Append(CsrfCookie, csrfToken, common);
+    }
+
+    private void ClearSessionCookies()
+    {
+        Response.Cookies.Delete(RefreshCookie, new CookieOptions
+        {
+            Secure = true,
+            SameSite = SameSiteMode.Strict,
+            Path = "/api/auth"
+        });
+        Response.Cookies.Delete(CsrfCookie, new CookieOptions
+        {
+            Secure = true,
+            SameSite = SameSiteMode.Strict,
+            Path = "/"
+        });
+    }
+
+    private static string NewToken() =>
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+
+    private static string HashToken(string token) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+
+    private static bool FixedTimeEquals(string left, string right) =>
+        CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(left),
+            Encoding.UTF8.GetBytes(right));
+
     private static string HashResetToken(string token)
     {
         return Convert.ToHexString(
