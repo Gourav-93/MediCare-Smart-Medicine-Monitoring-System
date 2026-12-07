@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using MediCare.Models;
+using MediCare.Services.Interfaces;
 
 namespace MediCare.Controllers;
 
@@ -15,10 +16,17 @@ namespace MediCare.Controllers;
 public class CaregiverDashboardController : ControllerBase
 {
     private readonly AppDbContext _context;
+    private readonly ITimeZoneConversionService _timeZones;
+    private readonly TimeProvider _timeProvider;
 
-    public CaregiverDashboardController(AppDbContext context)
+    public CaregiverDashboardController(
+        AppDbContext context,
+        ITimeZoneConversionService timeZones,
+        TimeProvider timeProvider)
     {
         _context = context;
+        _timeZones = timeZones;
+        _timeProvider = timeProvider;
     }
 
     private int GetCurrentUserId()
@@ -27,8 +35,10 @@ public class CaregiverDashboardController : ControllerBase
         return int.TryParse(claim, out var id) && id > 0 ? id : 0;
     }
 
-    private static bool IsEffectiveOccurrence(
-        MedicineSchedule schedule, DateTime occurrence)
+    private bool IsEffectiveOccurrence(
+        MedicineSchedule schedule,
+        DateTime occurrence,
+        string? timeZoneId)
     {
         if (!string.Equals(schedule.Frequency, "Daily", StringComparison.OrdinalIgnoreCase) ||
             schedule.Time < TimeSpan.Zero || schedule.Time >= TimeSpan.FromDays(1) ||
@@ -38,12 +48,7 @@ public class CaregiverDashboardController : ControllerBase
             !schedule.EffectiveFrom.HasValue)
             return false;
 
-        var wallTime = DateTime.SpecifyKind(occurrence, DateTimeKind.Unspecified);
-        if (TimeZoneInfo.Local.IsInvalidTime(wallTime) ||
-            TimeZoneInfo.Local.IsAmbiguousTime(wallTime))
-            return false;
-
-        var utc = TimeZoneInfo.ConvertTimeToUtc(wallTime, TimeZoneInfo.Local);
+        var utc = _timeZones.ConvertLocalToUtc(occurrence, timeZoneId);
         return utc >= schedule.EffectiveFrom.Value &&
             (!schedule.EffectiveUntil.HasValue ||
              utc < schedule.EffectiveUntil.Value) &&
@@ -76,6 +81,11 @@ public class CaregiverDashboardController : ControllerBase
                 cp.Status == "APPROVED")
             .Select(cp => cp.Patient)
             .ToListAsync();
+
+        linkedPatients = linkedPatients
+            .GroupBy(patient => patient.Id)
+            .Select(group => group.First())
+            .ToList();
 
         var patientIds = linkedPatients
             .Select(p => p.Id)
@@ -116,11 +126,28 @@ public class CaregiverDashboardController : ControllerBase
             .OrderByDescending(e => e.CreatedAt)
             .ToListAsync();
 
-        // Read-only dashboard: recovery and status transitions belong to the worker.
-        var now = DateTime.Now;
-        var today = now.Date;
-        var tomorrow = today.AddDays(1);
-        var overdueCutoff = now.AddMinutes(-15);
+        // Each patient has an independent local day. A caregiver can monitor
+        // patients in different timezones, so one server-local date is invalid.
+        var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
+        var patientDays = linkedPatients.ToDictionary(patient => patient.Id, patient =>
+        {
+            var localNow = _timeZones.GetLocalNow(patient.TimeZoneId);
+            var today = localNow.Date;
+            var tomorrow = today.AddDays(1);
+            return new PatientDay(
+                patient.TimeZoneId,
+                localNow.DateTime,
+                today,
+                tomorrow,
+                _timeZones.ConvertLocalToUtc(today, patient.TimeZoneId),
+                _timeZones.ConvertLocalToUtc(tomorrow, patient.TimeZoneId));
+        });
+        var minimumLocalDate = patientDays.Count == 0
+            ? nowUtc.Date
+            : patientDays.Values.Min(day => day.Today);
+        var maximumLocalDate = patientDays.Count == 0
+            ? nowUtc.Date
+            : patientDays.Values.Max(day => day.Today);
 
         var missedMedicines = await _context.MedicineLogs
             .AsNoTracking()
@@ -141,22 +168,42 @@ public class CaregiverDashboardController : ControllerBase
                 !schedule.Medicine.IsDeleted &&
                 schedule.Frequency.ToUpper() == "DAILY" &&
                 patientIds.Contains(schedule.Medicine.PatientId) &&
-                schedule.Medicine.StartDate.Date <= today &&
-                schedule.Medicine.EndDate.Date >= today)
+                schedule.Medicine.StartDate.Date <= maximumLocalDate &&
+                schedule.Medicine.EndDate.Date >= minimumLocalDate)
             .OrderBy(schedule => schedule.Time)
             .ToListAsync();
 
         // Match against all effective schedule identities, including records
         // with inconsistent patient IDs. Such records are never returned.
         todayAllSchedules = todayAllSchedules
-            .Where(s => s.Time >= TimeSpan.Zero &&
-                        s.Time < TimeSpan.FromDays(1) &&
-                        IsEffectiveOccurrence(s, today.Add(s.Time)))
+            .Where(schedule =>
+            {
+                if (!patientDays.TryGetValue(
+                    schedule.Medicine.PatientId, out var day))
+                    return false;
+                return schedule.Time >= TimeSpan.Zero &&
+                    schedule.Time < TimeSpan.FromDays(1) &&
+                    IsEffectiveOccurrence(
+                        schedule,
+                        day.Today.Add(schedule.Time),
+                        day.TimeZoneId);
+            })
             .ToList();
 
         var todayScheduleIds = todayAllSchedules.Select(s => s.Id).ToList();
 
-        // Today's medicine logs for pending calculation
+        var minimumUtc = patientDays.Count == 0
+            ? nowUtc
+            : patientDays.Values.Min(day => day.TodayUtc);
+        var maximumUtc = patientDays.Count == 0
+            ? nowUtc
+            : patientDays.Values.Max(day => day.TomorrowUtc);
+        var maximumLocalTomorrow = patientDays.Count == 0
+            ? nowUtc.Date.AddDays(1)
+            : patientDays.Values.Max(day => day.Tomorrow);
+
+        // Load a bounded superset, then apply each patient's exact local/UTC
+        // window in memory. This keeps one query for all approved patients.
         var todaysLogs = await _context.MedicineLogs
             .AsNoTracking()
             .Include(log => log.Medicine)
@@ -166,19 +213,34 @@ public class CaregiverDashboardController : ControllerBase
                 (patientIds.Contains(log.PatientId) ||
                  (log.ScheduleId.HasValue &&
                   todayScheduleIds.Contains(log.ScheduleId.Value))) &&
-                ((log.OriginalScheduledTime.HasValue &&
-                  log.OriginalScheduledTime.Value >= today &&
-                  log.OriginalScheduledTime.Value < tomorrow) ||
-                 (!log.OriginalScheduledTime.HasValue &&
-                  log.ScheduledTime >= today && log.ScheduledTime < tomorrow)))
+                ((((log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc).HasValue) &&
+                  (log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc) >= minimumUtc &&
+                  (log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc) < maximumUtc) ||
+                 (!(log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc).HasValue &&
+                  (log.OriginalScheduledTime ?? log.ScheduledTime) >= minimumLocalDate &&
+                  (log.OriginalScheduledTime ?? log.ScheduledTime) < maximumLocalTomorrow)))
             .ToListAsync();
+
+        todaysLogs = todaysLogs.Where(log =>
+        {
+            if (!patientDays.TryGetValue(log.PatientId, out var day))
+                return false;
+            var utc = log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc;
+            return utc.HasValue
+                ? utc.Value >= day.TodayUtc && utc.Value < day.TomorrowUtc
+                : (log.OriginalScheduledTime ?? log.ScheduledTime) >= day.Today &&
+                  (log.OriginalScheduledTime ?? log.ScheduledTime) < day.Tomorrow;
+        }).ToList();
 
         var pendingMedicines = new List<MedicineLog>();
         var pendingSchedules = new List<MedicineSchedule>();
 
         foreach (var schedule in todayAllSchedules)
         {
-            var scheduledTime = today.Add(schedule.Time);
+            var day = patientDays[schedule.Medicine.PatientId];
+            var scheduledTime = day.Today.Add(schedule.Time);
+            var scheduledTimeUtc = _timeZones.ConvertLocalToUtc(
+                scheduledTime, day.TimeZoneId);
 
             var matches = todaysLogs.Where(l =>
                 l.ScheduleId == schedule.Id &&
@@ -214,7 +276,9 @@ public class CaregiverDashboardController : ControllerBase
                 continue;
 
             // Do not present expired doses as pending while recovery catches up.
-            if ((log?.ScheduledTime ?? scheduledTime) <= overdueCutoff)
+            var dueUtc = log?.NextReminderAtUtc ??
+                log?.ScheduledTimeUtc ?? scheduledTimeUtc;
+            if (dueUtc <= nowUtc.AddMinutes(-15))
                 continue;
 
             pendingSchedules.Add(schedule);
@@ -234,6 +298,8 @@ public class CaregiverDashboardController : ControllerBase
                     ScheduleId = schedule.Id,
                     ScheduledTime = scheduledTime,
                     OriginalScheduledTime = scheduledTime,
+                    ScheduledTimeUtc = scheduledTimeUtc,
+                    OriginalScheduledTimeUtc = scheduledTimeUtc,
                     Status = "Pending",
                     MedicineName = schedule.Medicine.Name,
                     Dosage = schedule.Medicine.Dosage,
@@ -242,15 +308,23 @@ public class CaregiverDashboardController : ControllerBase
             }
         }
 
-        pendingMedicines = pendingMedicines.OrderBy(log => log.ScheduledTime).Take(20).ToList();
+        pendingMedicines = pendingMedicines
+            .OrderBy(log => log.NextReminderAtUtc ?? log.ScheduledTimeUtc ??
+                _timeZones.ConvertLocalToUtc(
+                    log.ScheduledTime,
+                    linkedPatients.First(patient => patient.Id == log.PatientId)
+                        .TimeZoneId))
+            .Take(20)
+            .ToList();
 
         // Aggregate finalized occurrences in the database instead of
         // loading every historical log into application memory.
-        var finalizedCounts = await _context.MedicineLogs
+        var finalizedUtcCounts = await _context.MedicineLogs
             .AsNoTracking()
             .Where(log => patientIds.Contains(log.PatientId) &&
                 (log.Status == "Taken" || log.Status == "Missed") &&
-                (log.OriginalScheduledTime ?? log.ScheduledTime) <= now)
+                (log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc).HasValue &&
+                (log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc) <= nowUtc)
             .GroupBy(log => new { log.PatientId, log.Status })
             .Select(group => new
             {
@@ -260,18 +334,36 @@ public class CaregiverDashboardController : ControllerBase
             })
             .ToListAsync();
 
-        var countsByPatient = finalizedCounts.ToLookup(x => x.PatientId);
+        var legacyFinalized = await _context.MedicineLogs
+            .AsNoTracking()
+            .Where(log => patientIds.Contains(log.PatientId) &&
+                (log.Status == "Taken" || log.Status == "Missed") &&
+                !(log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc).HasValue)
+            .Select(log => new
+            {
+                log.PatientId,
+                log.Status,
+                Scheduled = log.OriginalScheduledTime ?? log.ScheduledTime
+            })
+            .ToListAsync();
+
+        var countMap = finalizedUtcCounts.ToDictionary(
+            item => (item.PatientId, item.Status.ToUpperInvariant()),
+            item => item.Count);
+        foreach (var group in legacyFinalized
+            .Where(log => patientDays.TryGetValue(log.PatientId, out var day) &&
+                log.Scheduled <= day.LocalNow)
+            .GroupBy(log =>
+                (log.PatientId, Status: log.Status.ToUpperInvariant())))
+        {
+            countMap[group.Key] = countMap.GetValueOrDefault(group.Key) + group.Count();
+        }
 
         var adherence = linkedPatients
             .Select(patient =>
             {
-                var counts = countsByPatient[patient.Id];
-                var taken = counts.Where(x => string.Equals(
-                    x.Status, "Taken", StringComparison.OrdinalIgnoreCase))
-                    .Sum(x => x.Count);
-                var missed = counts.Where(x => string.Equals(
-                    x.Status, "Missed", StringComparison.OrdinalIgnoreCase))
-                    .Sum(x => x.Count);
+                var taken = countMap.GetValueOrDefault((patient.Id, "TAKEN"));
+                var missed = countMap.GetValueOrDefault((patient.Id, "MISSED"));
                 var total = taken + missed;
 
                 var percentage = total == 0
@@ -325,4 +417,12 @@ public class CaregiverDashboardController : ControllerBase
 
         return Ok(dashboard);
     }
+
+    private sealed record PatientDay(
+        string? TimeZoneId,
+        DateTime LocalNow,
+        DateTime Today,
+        DateTime Tomorrow,
+        DateTime TodayUtc,
+        DateTime TomorrowUtc);
 }
