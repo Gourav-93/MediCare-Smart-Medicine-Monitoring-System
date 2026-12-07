@@ -5,6 +5,7 @@ using MediCare.DTOs;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using MediCare.Services.Interfaces;
 
 namespace MediCare.Controllers;
 
@@ -17,10 +18,17 @@ namespace MediCare.Controllers;
 public class AdminDashboardController : ControllerBase
 {
     private readonly AppDbContext _context;
+    private readonly ITimeZoneConversionService _timeZones;
+    private readonly TimeProvider _timeProvider;
 
-    public AdminDashboardController(AppDbContext context)
+    public AdminDashboardController(
+        AppDbContext context,
+        ITimeZoneConversionService timeZones,
+        TimeProvider timeProvider)
     {
         _context = context;
+        _timeZones = timeZones;
+        _timeProvider = timeProvider;
     }
 
     // Validate authenticated user identity.
@@ -44,7 +52,7 @@ public class AdminDashboardController : ControllerBase
             return Unauthorized();
         }
 
-        var now = DateTime.Now;
+        var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
 
         // Overall system statistics.
         var totalUsers = await _context.Users
@@ -67,14 +75,13 @@ public class AdminDashboardController : ControllerBase
         // Count only finalized occurrences that are due.
         // OriginalScheduledTime preserves occurrence identity
         // even when a medicine dose has been snoozed.
-        var finalizedCounts = await _context.MedicineLogs
+        var finalizedUtcCounts = await _context.MedicineLogs
             .AsNoTracking()
             .Where(log =>
                 (log.Status == "Taken" ||
                  log.Status == "Missed") &&
-
-                (log.OriginalScheduledTime ??
-                 log.ScheduledTime) <= now)
+                (log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc).HasValue &&
+                (log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc) <= nowUtc)
             .GroupBy(log => log.Status)
             .Select(group => new
             {
@@ -83,13 +90,32 @@ public class AdminDashboardController : ControllerBase
             })
             .ToListAsync();
 
-        var totalTakenDoses = finalizedCounts
-            .Where(x => x.Status == "Taken")
-            .Sum(x => x.Count);
+        var legacyFinalized = await _context.MedicineLogs
+            .AsNoTracking()
+            .Where(log =>
+                (log.Status == "Taken" || log.Status == "Missed") &&
+                !(log.OriginalScheduledTimeUtc ?? log.ScheduledTimeUtc).HasValue)
+            .Select(log => new
+            {
+                log.Status,
+                Occurrence = log.OriginalScheduledTime ?? log.ScheduledTime,
+                log.Patient.TimeZoneId
+            })
+            .ToListAsync();
 
-        var totalMissedDoses = finalizedCounts
+        var legacyCounts = legacyFinalized
+            .Where(log => _timeZones.ConvertLocalToUtc(
+                log.Occurrence, log.TimeZoneId) <= nowUtc)
+            .GroupBy(log => log.Status)
+            .ToDictionary(group => group.Key, group => group.Count());
+
+        var totalTakenDoses = finalizedUtcCounts
+            .Where(x => x.Status == "Taken")
+            .Sum(x => x.Count) + legacyCounts.GetValueOrDefault("Taken");
+
+        var totalMissedDoses = finalizedUtcCounts
             .Where(x => x.Status == "Missed")
-            .Sum(x => x.Count);
+            .Sum(x => x.Count) + legacyCounts.GetValueOrDefault("Missed");
 
         // Pending and Snoozed are both unfinished doses.
         // Deleted medicines are excluded from active pending
