@@ -1,7 +1,11 @@
 using MediCare.Data;
 using MediCare.Models;
 using MediCare.Services.Interfaces;
+using MediCare.Services;
+using MediCare.Configuration;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using MediCare.Infrastructure;
 
 namespace MediCare.BackgroundServices;
     
@@ -9,13 +13,25 @@ public class MedicineReminderBackgroundService : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<MedicineReminderBackgroundService> _logger;
+    private readonly ITimeZoneConversionService _timeZones;
+    private readonly TimeProvider _timeProvider;
+    private readonly SchedulingOptions _options;
+    private readonly IRealtimeEventPublisher _realtime;
 
     public MedicineReminderBackgroundService(
         IServiceScopeFactory scopeFactory,
-        ILogger<MedicineReminderBackgroundService> logger)
+        ILogger<MedicineReminderBackgroundService> logger,
+        ITimeZoneConversionService timeZones,
+        TimeProvider timeProvider,
+        IOptions<SchedulingOptions> options,
+        IRealtimeEventPublisher realtime)
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
+        _timeZones = timeZones;
+        _timeProvider = timeProvider;
+        _options = options.Value;
+        _realtime = realtime;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -43,7 +59,7 @@ public class MedicineReminderBackgroundService : BackgroundService
             try
             {
                 await Task.Delay(
-                    TimeSpan.FromSeconds(15),
+                    TimeSpan.FromSeconds(_options.PollingSeconds),
                     stoppingToken);
             }
             catch (OperationCanceledException)
@@ -54,20 +70,12 @@ public class MedicineReminderBackgroundService : BackgroundService
         }
     }
 
-    // Bounded recovery: today plus the previous seven calendar days.
-    private const int RecoveryDays = 7;
-
     private async Task CheckMedicineSchedulesAsync(
         CancellationToken stoppingToken)
     {
         using var scope = _scopeFactory.CreateScope();
         var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         var emailService = scope.ServiceProvider.GetRequiredService<IEmailService>();
-
-        // Preserve the existing local-time convention until B17 is addressed.
-        var now = DateTime.Now;
-        var today = now.Date;
-        var recoveryStart = today.AddDays(-RecoveryDays);
 
         // Do not globally mark overdue rows: a cancelled or unknown legacy
         // occurrence must not be converted into a missed dose.
@@ -83,7 +91,12 @@ public class MedicineReminderBackgroundService : BackgroundService
         foreach (var medicine in medicines)
         {
             stoppingToken.ThrowIfCancellationRequested();
-            await CheckLowStockAndRefillAlertsAsync(context, medicine, stoppingToken);
+            await CheckLowStockAndRefillAlertsAsync(
+                context, medicine, _timeZones, _timeProvider, stoppingToken);
+
+            var now = _timeZones.GetLocalNow(medicine.Patient.TimeZoneId).DateTime;
+            var today = now.Date;
+            var recoveryStart = today.AddDays(-_options.RecoveryDays);
 
             var firstDay = medicine.StartDate.Date > recoveryStart
                 ? medicine.StartDate.Date : recoveryStart;
@@ -92,8 +105,7 @@ public class MedicineReminderBackgroundService : BackgroundService
 
             foreach (var schedule in medicine.MedicineSchedules)
             {
-                if (!string.Equals(schedule.Frequency, "Daily", StringComparison.OrdinalIgnoreCase) ||
-                    schedule.Time < TimeSpan.Zero || schedule.Time >= TimeSpan.FromDays(1))
+                if (schedule.Time < TimeSpan.Zero || schedule.Time >= TimeSpan.FromDays(1))
                     continue;
 
                 for (var day = firstDay; day <= lastDay; day = day.AddDays(1))
@@ -101,6 +113,7 @@ public class MedicineReminderBackgroundService : BackgroundService
                     stoppingToken.ThrowIfCancellationRequested();
                     var occurrence = day.Add(schedule.Time);
                     if (occurrence > now.AddMinutes(2) ||
+                         !ScheduleRecurrencePolicy.OccursOn(schedule, day) ||
                          !IsEffectiveOccurrence(schedule, medicine, occurrence))
                         continue;
 
@@ -109,60 +122,111 @@ public class MedicineReminderBackgroundService : BackgroundService
                     if (log == null || log.Status == "Cancelled")
                         continue; // Invalid, ambiguous or cancelled occurrence.
 
-                    // The occurrence was validated and any overdue transition
-                    // was performed under the medicine lock in the helper.
-                    var effectiveTime = log.ScheduledTime;
+                    var leaseId = Guid.NewGuid().ToString("N");
+                    var claimedAtUtc = _timeProvider.GetUtcNow().UtcDateTime;
+                    if (!await TryClaimOccurrenceAsync(
+                            context, log.Id, leaseId, claimedAtUtc, stoppingToken))
+                        continue;
 
-                    // Do not replay old reminders or flood users after downtime.
-                    // Keep existing email occurrence keys stable.
-                    if (log.Status == "Pending" && now >= occurrence.AddMinutes(-2) &&
-                        now < occurrence.AddMinutes(15))
+                    try
                     {
-                        await TrySendReminderEmailAsync(context, emailService,
-                            schedule, medicine, occurrence, stoppingToken);
+                        // The occurrence was validated and any overdue transition
+                        // was performed under the medicine lock in the helper.
+                        var effectiveTime = log.ScheduledTime;
+
+                        // Do not replay old reminders or flood users after downtime.
+                        // Keep existing email occurrence keys stable.
+                        if ((log.Status == "Pending" || log.Status == "Snoozed") &&
+                            now >= effectiveTime.AddMinutes(-2) &&
+                            now < effectiveTime.AddMinutes(15))
+                        {
+                            await TrySendReminderEmailAsync(context, emailService,
+                                schedule, medicine, occurrence, log.Status,
+                                log.SnoozeCount, log.Id, stoppingToken);
+                        }
+
+                        if (log.Status == "Missed" &&
+                            now >= effectiveTime.AddMinutes(15) &&
+                            now <= occurrence.AddHours(6))
+                        {
+                            await TrySendMissedEmailAsync(context, emailService,
+                                schedule, medicine, occurrence, log.Id, stoppingToken);
+                        }
+
+                        if (log.Status == "Missed" &&
+                            now >= effectiveTime.AddMinutes(15) &&
+                            now >= occurrence.AddMinutes(30) &&
+                            now <= occurrence.AddHours(12))
+                        {
+                            await TrySendCaregiverAlertAsync(context, emailService,
+                                schedule, medicine, occurrence, log.Id, stoppingToken);
+                        }
                     }
-
-                    if (log.Status == "Missed" &&
-                        now >= effectiveTime.AddMinutes(15) &&
-                        now <= occurrence.AddHours(6))
+                    finally
                     {
-                        await TrySendMissedEmailAsync(context, emailService,
-                            schedule, medicine, occurrence, stoppingToken);
-                    }
-
-                    if (log.Status == "Missed" &&
-                        now >= effectiveTime.AddMinutes(15) &&
-                        now >= occurrence.AddMinutes(30) &&
-                        now <= occurrence.AddHours(12))
-                    {
-                        await TrySendCaregiverAlertAsync(context, emailService,
-                            schedule, medicine, occurrence, stoppingToken);
+                        await ReleaseOccurrenceClaimAsync(
+                            context, log.Id, leaseId, CancellationToken.None);
                     }
                 }
             }
         }
     }
 
-    // Lifecycle timestamps are UTC; occurrence keys retain the existing
-    // server-local wall time convention until B17 is migrated consistently.
-    private static bool IsEffectiveOccurrence(
+    private async Task<bool> TryClaimOccurrenceAsync(
+        AppDbContext context,
+        int medicineLogId,
+        string leaseId,
+        DateTime claimedAtUtc,
+        CancellationToken cancellationToken)
+    {
+        var leaseUntilUtc = MedicineLogLeasePolicy.GetLeaseUntilUtc(
+            claimedAtUtc, _options.ProcessingLeaseSeconds);
+        var changed = await context.MedicineLogs
+            .Where(log =>
+                log.Id == medicineLogId &&
+                MedicineLogLeasePolicy.ClaimableStatuses.Contains(log.Status) &&
+                (!log.ProcessingLeaseUntilUtc.HasValue ||
+                 log.ProcessingLeaseUntilUtc <= claimedAtUtc))
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(log => log.ProcessingLeaseId, leaseId)
+                .SetProperty(log => log.ProcessingClaimedAtUtc,
+                    (DateTime?)claimedAtUtc)
+                .SetProperty(log => log.ProcessingLeaseUntilUtc,
+                    (DateTime?)leaseUntilUtc), cancellationToken);
+        return changed == 1;
+    }
+
+    private static async Task ReleaseOccurrenceClaimAsync(
+        AppDbContext context,
+        int medicineLogId,
+        string leaseId,
+        CancellationToken cancellationToken)
+    {
+        await context.MedicineLogs
+            .Where(log => log.Id == medicineLogId &&
+                log.ProcessingLeaseId == leaseId)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(log => log.ProcessingLeaseId, (string?)null)
+                .SetProperty(log => log.ProcessingClaimedAtUtc, (DateTime?)null)
+                .SetProperty(log => log.ProcessingLeaseUntilUtc, (DateTime?)null),
+                cancellationToken);
+    }
+
+    private bool IsEffectiveOccurrence(
         MedicineSchedule schedule, Medicine medicine, DateTime occurrence)
     {
         if (medicine.IsDeleted || schedule.MedicineId != medicine.Id || !schedule.EffectiveFrom.HasValue ||
             (schedule.IsRetired && !schedule.EffectiveUntil.HasValue) ||
-            !string.Equals(schedule.Frequency, "Daily", StringComparison.OrdinalIgnoreCase) ||
             schedule.Time < TimeSpan.Zero || schedule.Time >= TimeSpan.FromDays(1) ||
             occurrence.TimeOfDay != schedule.Time ||
+            !ScheduleRecurrencePolicy.OccursOn(schedule, occurrence.Date) ||
             occurrence.Date < medicine.StartDate.Date ||
             occurrence.Date > medicine.EndDate.Date)
             return false;
 
-        var wallTime = DateTime.SpecifyKind(occurrence, DateTimeKind.Unspecified);
-        if (TimeZoneInfo.Local.IsInvalidTime(wallTime) ||
-            TimeZoneInfo.Local.IsAmbiguousTime(wallTime))
-            return false;
-
-        var utc = TimeZoneInfo.ConvertTimeToUtc(wallTime, TimeZoneInfo.Local);
+        var utc = _timeZones.ConvertLocalToUtc(
+            occurrence,
+            medicine.Patient?.TimeZoneId);
         return utc >= schedule.EffectiveFrom.Value &&
             (!schedule.EffectiveUntil.HasValue || utc < schedule.EffectiveUntil.Value);
     }
@@ -185,11 +249,11 @@ public class MedicineReminderBackgroundService : BackgroundService
             .FirstOrDefaultAsync(s => s.Id == schedule.Id &&
                 s.MedicineId == medicine.Id, stoppingToken);
         if (current == null || current.Medicine.PatientId != medicine.PatientId ||
-            !IsEffectiveOccurrence(current, current.Medicine, occurrence))
+            !IsEffectiveOccurrence(current, medicine, occurrence))
             return null;
 
         // Use the immutable occurrence key first, then validate ownership.
-        now = DateTime.Now;
+        now = _timeZones.GetLocalNow(medicine.Patient.TimeZoneId).DateTime;
         if (occurrence > now.AddMinutes(2)) return null;
 
         var exact = context.MedicineLogs.AsNoTracking().Where(x =>
@@ -217,15 +281,23 @@ public class MedicineReminderBackgroundService : BackgroundService
         }
 
         var log = matches.SingleOrDefault();
+        var created = false;
+        var becameMissed = false;
         if (log == null)
         {
+            var occurrenceUtc = _timeZones.ConvertLocalToUtc(
+                occurrence,
+                medicine.Patient.TimeZoneId);
             log = new MedicineLog
             {
                 MedicineId = medicine.Id,
                 PatientId = medicine.PatientId,
                 ScheduleId = current.Id,
                 ScheduledTime = occurrence,
+                ScheduledTimeUtc = occurrenceUtc,
                 OriginalScheduledTime = occurrence,
+                OriginalScheduledTimeUtc = occurrenceUtc,
+                NextReminderAtUtc = occurrenceUtc,
                 Status = now >= occurrence.AddMinutes(15) ? "Missed" : "Pending",
                 MedicineName = current.Medicine.Name,
                 Dosage = current.Medicine.Dosage,
@@ -236,6 +308,7 @@ public class MedicineReminderBackgroundService : BackgroundService
             {
                 await context.SaveChangesAsync(stoppingToken);
                 context.Entry(log).State = EntityState.Detached;
+                created = true;
             }
             catch (DbUpdateException ex) when (ex.InnerException is MySqlConnector.MySqlException { Number: 1062 })
             {
@@ -267,14 +340,23 @@ public class MedicineReminderBackgroundService : BackgroundService
             if (changed != 1)
                 throw new DbUpdateConcurrencyException("Dose changed during overdue processing.");
             log.Status = "Missed";
+            becameMissed = true;
         }
         await transaction.CommitAsync(stoppingToken);
+        if (created)
+            await _realtime.PublishToPatientAsync(medicine.PatientId, "dose.created",
+                new { log.Id, log.MedicineId, log.ScheduleId, log.Status,
+                    log.OriginalScheduledTimeUtc }, stoppingToken);
+        if (becameMissed)
+            await _realtime.PublishToPatientAsync(medicine.PatientId, "dose.missed",
+                new { log.Id, log.MedicineId, log.ScheduleId, log.Status,
+                    log.OriginalScheduledTimeUtc }, stoppingToken);
         return log;
     }
 
     // Re-read occurrence and lifecycle state just before notification work.
     // Do not hold the medicine transaction open across external email I/O.
-    private static async Task<bool> CanNotifyOccurrenceAsync(
+    private async Task<bool> CanNotifyOccurrenceAsync(
         AppDbContext context, MedicineSchedule schedule, Medicine medicine,
         DateTime occurrence, string expectedStatus, CancellationToken stoppingToken)
     {
@@ -290,18 +372,28 @@ public class MedicineReminderBackgroundService : BackgroundService
             log.Status != expectedStatus || log.CancelledAt.HasValue ||
             log.CancellationReason != null || log.Schedule == null ||
             log.Schedule.Medicine.PatientId != medicine.PatientId ||
-            !IsEffectiveOccurrence(log.Schedule, log.Schedule.Medicine, occurrence))
+            !IsEffectiveOccurrence(log.Schedule, medicine, occurrence))
             return false;
 
-        var now = DateTime.Now;
-        return expectedStatus == "Pending"
-            ? now >= occurrence.AddMinutes(-2) && now < occurrence.AddMinutes(15)
+        var now = _timeZones.GetLocalNow(medicine.Patient.TimeZoneId).DateTime;
+        return expectedStatus is "Pending" or "Snoozed"
+            ? now >= log.ScheduledTime.AddMinutes(-2) &&
+              now < log.ScheduledTime.AddMinutes(15)
             : expectedStatus == "Missed" && now >= log.ScheduledTime.AddMinutes(15);
     }
 
-    private async Task TrySendReminderEmailAsync(AppDbContext context, IEmailService emailService, MedicineSchedule schedule, Medicine medicine, DateTime scheduledTime, CancellationToken stoppingToken)
+    private async Task TrySendReminderEmailAsync(
+        AppDbContext context,
+        IEmailService emailService,
+        MedicineSchedule schedule,
+        Medicine medicine,
+        DateTime scheduledTime,
+        string expectedStatus,
+        int snoozeAttempt,
+        int medicineLogId,
+        CancellationToken stoppingToken)
     {
-        if (!await CanNotifyOccurrenceAsync(context, schedule, medicine, scheduledTime, "Pending", stoppingToken)) return;
+        if (!await CanNotifyOccurrenceAsync(context, schedule, medicine, scheduledTime, expectedStatus, stoppingToken)) return;
         if (medicine.Patient?.User == null) return;
         var recipientEmail = medicine.Patient.User.Email;
         var patientUserId = medicine.Patient.UserId;
@@ -312,12 +404,11 @@ public class MedicineReminderBackgroundService : BackgroundService
             .FirstOrDefaultAsync(p => p.UserId == patientUserId, stoppingToken);
 
         // 1. In-App Notification for Patient Reminder
+        var occurrenceId = $"schedule:{schedule.Id}:{scheduledTime:O}";
+        var notificationKey =
+            $"medicine-reminder:user:{patientUserId}:log:{medicineLogId}:snooze:{snoozeAttempt}";
         bool reminderAlreadyNotified = await context.Notifications.AnyAsync(n =>
-            n.UserId == patientUserId &&
-            n.Type == "MedicineReminder" &&
-            n.Message.Contains(medicine.Name) &&
-            n.CreatedAt >= scheduledTime.AddMinutes(-5) &&
-            n.CreatedAt <= scheduledTime.AddMinutes(60), stoppingToken);
+            n.DeduplicationKey == notificationKey, stoppingToken);
 
         bool inAppEnabled = userPref == null || (userPref.DoseReminders && userPref.InAppNotifications);
         if (!reminderAlreadyNotified && inAppEnabled)
@@ -329,10 +420,19 @@ public class MedicineReminderBackgroundService : BackgroundService
                 Message = $"Time to take {medicine.Name}.",
                 Type = "MedicineReminder",
                 IsRead = false,
-                CreatedAt = DateTime.Now
+                CreatedAt = _timeProvider.GetUtcNow().UtcDateTime,
+                PatientId = medicine.PatientId,
+                MedicineId = medicine.Id,
+                MedicineLogId = medicineLogId,
+                ScheduledOccurrenceId = occurrenceId,
+                SnoozeAttempt = snoozeAttempt,
+                DeduplicationKey = notificationKey
             };
             context.Notifications.Add(patientNotification);
             await context.SaveChangesAsync(stoppingToken);
+            await _realtime.PublishToUserAsync(patientUserId, "notification.created",
+                new { patientNotification.Id, patientNotification.Type,
+                    patientNotification.IsRead, patientNotification.CreatedAt }, stoppingToken);
         }
 
         // 2. Email Notification for Patient Reminder
@@ -341,7 +441,7 @@ public class MedicineReminderBackgroundService : BackgroundService
         var deliveryLog = await context.EmailDeliveryLogs.FirstOrDefaultAsync(
             l => l.MedicineScheduleId == schedule.Id &&
                  l.ScheduledOccurrence == scheduledTime &&
-                 l.NotificationType == "Reminder" &&
+                 l.NotificationType == $"Reminder:{snoozeAttempt}" &&
                  l.RecipientEmail == recipientEmail, stoppingToken);
 
         if (deliveryLog != null && (deliveryLog.Status == "Sent" || deliveryLog.Status == "Suppressed" || deliveryLog.RetryCount >= 3))
@@ -356,7 +456,7 @@ public class MedicineReminderBackgroundService : BackgroundService
                 {
                     MedicineScheduleId = schedule.Id,
                     ScheduledOccurrence = scheduledTime,
-                    NotificationType = "Reminder",
+                    NotificationType = $"Reminder:{snoozeAttempt}",
                     RecipientEmail = recipientEmail,
                     Status = "Suppressed"
                 };
@@ -376,7 +476,7 @@ public class MedicineReminderBackgroundService : BackgroundService
             {
                 MedicineScheduleId = schedule.Id,
                 ScheduledOccurrence = scheduledTime,
-                NotificationType = "Reminder",
+                NotificationType = $"Reminder:{snoozeAttempt}",
                 RecipientEmail = recipientEmail,
                 Status = "Pending"
             };
@@ -384,7 +484,7 @@ public class MedicineReminderBackgroundService : BackgroundService
             await context.SaveChangesAsync(stoppingToken);
         }
 
-        if (!await CanNotifyOccurrenceAsync(context, schedule, medicine, scheduledTime, "Pending", stoppingToken)) return;
+        if (!await CanNotifyOccurrenceAsync(context, schedule, medicine, scheduledTime, expectedStatus, stoppingToken)) return;
 
         try
         {
@@ -402,7 +502,7 @@ public class MedicineReminderBackgroundService : BackgroundService
                 "MediCare Team");
 
             deliveryLog.Status = "Sent";
-            deliveryLog.SentAt = DateTime.Now;
+            deliveryLog.SentAt = _timeProvider.GetUtcNow().UtcDateTime;
             deliveryLog.ErrorMessage = null;
         }
         catch (Exception ex)
@@ -418,7 +518,7 @@ public class MedicineReminderBackgroundService : BackgroundService
         }
     }
 
-    private async Task TrySendMissedEmailAsync(AppDbContext context, IEmailService emailService, MedicineSchedule schedule, Medicine medicine, DateTime scheduledTime, CancellationToken stoppingToken)
+    private async Task TrySendMissedEmailAsync(AppDbContext context, IEmailService emailService, MedicineSchedule schedule, Medicine medicine, DateTime scheduledTime, int medicineLogId, CancellationToken stoppingToken)
     {
         if (!await CanNotifyOccurrenceAsync(context, schedule, medicine, scheduledTime, "Missed", stoppingToken)) return;
         if (medicine.Patient?.User == null) return;
@@ -431,12 +531,11 @@ public class MedicineReminderBackgroundService : BackgroundService
             .FirstOrDefaultAsync(p => p.UserId == patientUserId, stoppingToken);
 
         // 1. In-App Notification for Patient Missed Dose
+        var occurrenceId = $"schedule:{schedule.Id}:{scheduledTime:O}";
+        var notificationKey =
+            $"medicine-missed:user:{patientUserId}:log:{medicineLogId}";
         bool missedAlreadyNotified = await context.Notifications.AnyAsync(n =>
-            n.UserId == patientUserId &&
-            n.Type == "MedicineMissed" &&
-            n.Message.Contains(medicine.Name) &&
-            n.CreatedAt >= scheduledTime.AddMinutes(-5) &&
-            n.CreatedAt <= scheduledTime.AddMinutes(360), stoppingToken);
+            n.DeduplicationKey == notificationKey, stoppingToken);
 
         bool inAppEnabled = userPref == null || (userPref.MissedDoseAlerts && userPref.InAppNotifications);
         if (!missedAlreadyNotified && inAppEnabled)
@@ -448,7 +547,13 @@ public class MedicineReminderBackgroundService : BackgroundService
                 Message = $"You missed your {medicine.Name} dose.",
                 Type = "MedicineMissed",
                 IsRead = false,
-                CreatedAt = DateTime.Now
+                CreatedAt = _timeProvider.GetUtcNow().UtcDateTime,
+                PatientId = medicine.PatientId,
+                MedicineId = medicine.Id,
+                MedicineLogId = medicineLogId,
+                ScheduledOccurrenceId = occurrenceId,
+                SnoozeAttempt = null,
+                DeduplicationKey = notificationKey
             };
             context.Notifications.Add(patientNotification);
             await context.SaveChangesAsync(stoppingToken);
@@ -521,7 +626,7 @@ public class MedicineReminderBackgroundService : BackgroundService
                 "MediCare Team");
 
             deliveryLog.Status = "Sent";
-            deliveryLog.SentAt = DateTime.Now;
+            deliveryLog.SentAt = _timeProvider.GetUtcNow().UtcDateTime;
             deliveryLog.ErrorMessage = null;
         }
         catch (Exception ex)
@@ -537,7 +642,7 @@ public class MedicineReminderBackgroundService : BackgroundService
         }
     }
 
-    private async Task TrySendCaregiverAlertAsync(AppDbContext context, IEmailService emailService, MedicineSchedule schedule, Medicine medicine, DateTime scheduledTime, CancellationToken stoppingToken)
+    private async Task TrySendCaregiverAlertAsync(AppDbContext context, IEmailService emailService, MedicineSchedule schedule, Medicine medicine, DateTime scheduledTime, int medicineLogId, CancellationToken stoppingToken)
     {
         if (!await CanNotifyOccurrenceAsync(context, schedule, medicine, scheduledTime, "Missed", stoppingToken)) return;
         if (medicine.Patient?.User == null) return;
@@ -575,12 +680,11 @@ public class MedicineReminderBackgroundService : BackgroundService
             bool cgInAppEnabled = cgPref == null || (cgPref.CaregiverAlerts && cgPref.InAppNotifications);
             if (patientAllowedCg && cgInAppEnabled)
             {
+                var occurrenceId = $"schedule:{schedule.Id}:{scheduledTime:O}";
+                var notificationKey =
+                    $"caregiver-missed:user:{caregiverUserId}:log:{medicineLogId}";
                 bool cgAlreadyNotified = await context.Notifications.AnyAsync(n =>
-                    n.UserId == caregiverUserId &&
-                    n.Type == "CaregiverMedicineAlert30Min" &&
-                    n.Message.Contains(medicine.Name) &&
-                    n.CreatedAt >= scheduledTime.AddMinutes(-5) &&
-                    n.CreatedAt <= scheduledTime.AddMinutes(720), stoppingToken);
+                    n.DeduplicationKey == notificationKey, stoppingToken);
 
                 if (!cgAlreadyNotified)
                 {
@@ -591,7 +695,12 @@ public class MedicineReminderBackgroundService : BackgroundService
                         Message = $"The patient {patientName} missed {medicine.Name} for 30 minutes.",
                         Type = "CaregiverMedicineAlert30Min",
                         IsRead = false,
-                        CreatedAt = DateTime.Now
+                        CreatedAt = _timeProvider.GetUtcNow().UtcDateTime,
+                        PatientId = medicine.PatientId,
+                        MedicineId = medicine.Id,
+                        MedicineLogId = medicineLogId,
+                        ScheduledOccurrenceId = occurrenceId,
+                        DeduplicationKey = notificationKey
                     };
                     context.Notifications.Add(caregiverNotification);
                     await context.SaveChangesAsync(stoppingToken);
@@ -667,7 +776,7 @@ public class MedicineReminderBackgroundService : BackgroundService
                     "MediCare Team");
 
                 cgDeliveryLog.Status = "Sent";
-                cgDeliveryLog.SentAt = DateTime.Now;
+                cgDeliveryLog.SentAt = _timeProvider.GetUtcNow().UtcDateTime;
                 cgDeliveryLog.ErrorMessage = null;
             }
             catch (Exception ex)
@@ -688,13 +797,13 @@ public class MedicineReminderBackgroundService : BackgroundService
     public static async Task CheckLowStockAndRefillAlertsAsync(
         AppDbContext context,
         Medicine medicine,
+        ITimeZoneConversionService timeZones,
+        TimeProvider timeProvider,
         CancellationToken stoppingToken = default)
     {
         // Enforce existing threshold of 5
         if (medicine == null || medicine.IsDeleted || medicine.Stock > 5)
             return;
-
-        var today = DateTime.Today;
 
         if (medicine.Patient == null)
         {
@@ -710,6 +819,9 @@ public class MedicineReminderBackgroundService : BackgroundService
 
         var patientUserId = medicine.Patient.UserId;
         var patientName = medicine.Patient.User.Name;
+        var nowUtc = timeProvider.GetUtcNow().UtcDateTime;
+        var today = timeZones.GetLocalNow(
+            medicine.Patient.TimeZoneId).Date;
 
         var patientPref = await context.UserNotificationPreferences
             .AsNoTracking()
@@ -719,12 +831,10 @@ public class MedicineReminderBackgroundService : BackgroundService
         bool patientLowStockEnabled = patientPref == null || patientPref.LowStockAlerts;
         if (patientLowStockEnabled)
         {
-            // Prevent duplicate alert for this medicine today
+            var lowStockKey =
+                $"low-stock:user:{patientUserId}:medicine:{medicine.Id}:day:{today:yyyyMMdd}";
             bool patientAlreadyNotified = await context.Notifications.AnyAsync(n =>
-                n.UserId == patientUserId &&
-                n.Type == "Low Stock" &&
-                n.Message.Contains(medicine.Name) &&
-                n.CreatedAt >= today, stoppingToken);
+                n.DeduplicationKey == lowStockKey, stoppingToken);
 
             if (!patientAlreadyNotified)
             {
@@ -735,7 +845,10 @@ public class MedicineReminderBackgroundService : BackgroundService
                     Message = $"{medicine.Name} stock is low ({medicine.Stock} left). Please refill.",
                     Type = "Low Stock",
                     IsRead = false,
-                    CreatedAt = DateTime.Now
+                    CreatedAt = nowUtc,
+                    PatientId = medicine.PatientId,
+                    MedicineId = medicine.Id,
+                    DeduplicationKey = lowStockKey
                 };
                 context.Notifications.Add(patientNotification);
             }
@@ -761,12 +874,10 @@ public class MedicineReminderBackgroundService : BackgroundService
             bool cgLowStockEnabled = cgPref == null || cgPref.LowStockAlerts;
             if (cgLowStockEnabled)
             {
-                // Prevent duplicate low stock alert to caregiver today
+                var caregiverLowStockKey =
+                    $"low-stock:user:{cgUserId}:medicine:{medicine.Id}:day:{today:yyyyMMdd}";
                 bool cgAlreadyNotified = await context.Notifications.AnyAsync(n =>
-                    n.UserId == cgUserId &&
-                    n.Type == "Low Stock" &&
-                    n.Message.Contains(medicine.Name) &&
-                    n.CreatedAt >= today, stoppingToken);
+                    n.DeduplicationKey == caregiverLowStockKey, stoppingToken);
 
                 if (!cgAlreadyNotified)
                 {
@@ -777,7 +888,10 @@ public class MedicineReminderBackgroundService : BackgroundService
                         Message = $"Medicine '{medicine.Name}' for patient {patientName} is running low ({medicine.Stock} doses remaining).",
                         Type = "Low Stock",
                         IsRead = false,
-                        CreatedAt = DateTime.Now
+                        CreatedAt = nowUtc,
+                        PatientId = medicine.PatientId,
+                        MedicineId = medicine.Id,
+                        DeduplicationKey = caregiverLowStockKey
                     };
                     context.Notifications.Add(cgNotification);
                 }
@@ -788,12 +902,10 @@ public class MedicineReminderBackgroundService : BackgroundService
         bool patientRefillEnabled = patientPref == null || patientPref.RefillAlerts;
         if (patientRefillEnabled)
         {
-            // Prevent duplicate refill alert today
+            var refillKey =
+                $"refill:user:{patientUserId}:medicine:{medicine.Id}:day:{today:yyyyMMdd}";
             bool refillAlreadyNotified = await context.Notifications.AnyAsync(n =>
-                n.UserId == patientUserId &&
-                n.Type == "Refill" &&
-                n.Message.Contains(medicine.Name) &&
-                n.CreatedAt >= today, stoppingToken);
+                n.DeduplicationKey == refillKey, stoppingToken);
 
             if (!refillAlreadyNotified)
             {
@@ -804,7 +916,10 @@ public class MedicineReminderBackgroundService : BackgroundService
                     Message = $"Inventory check: Only {medicine.Stock} units remaining for {medicine.Name}. Please order a refill soon.",
                     Type = "Refill",
                     IsRead = false,
-                    CreatedAt = DateTime.Now
+                    CreatedAt = nowUtc,
+                    PatientId = medicine.PatientId,
+                    MedicineId = medicine.Id,
+                    DeduplicationKey = refillKey
                 };
                 context.Notifications.Add(refillNotification);
             }
@@ -823,11 +938,10 @@ public class MedicineReminderBackgroundService : BackgroundService
             bool cgRefillEnabled = cgPref == null || cgPref.RefillAlerts;
             if (cgRefillEnabled)
             {
+                var caregiverRefillKey =
+                    $"refill:user:{cgUserId}:medicine:{medicine.Id}:day:{today:yyyyMMdd}";
                 bool cgRefillNotified = await context.Notifications.AnyAsync(n =>
-                    n.UserId == cgUserId &&
-                    n.Type == "Refill" &&
-                    n.Message.Contains(medicine.Name) &&
-                    n.CreatedAt >= today, stoppingToken);
+                    n.DeduplicationKey == caregiverRefillKey, stoppingToken);
 
                 if (!cgRefillNotified)
                 {
@@ -838,7 +952,10 @@ public class MedicineReminderBackgroundService : BackgroundService
                         Message = $"Refill needed: Only {medicine.Stock} units remaining for {medicine.Name} (Patient: {patientName}).",
                         Type = "Refill",
                         IsRead = false,
-                        CreatedAt = DateTime.Now
+                        CreatedAt = nowUtc,
+                        PatientId = medicine.PatientId,
+                        MedicineId = medicine.Id,
+                        DeduplicationKey = caregiverRefillKey
                     };
                     context.Notifications.Add(cgRefillNotification);
                 }
