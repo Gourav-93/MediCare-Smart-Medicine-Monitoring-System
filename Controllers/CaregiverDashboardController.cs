@@ -87,6 +87,22 @@ public class CaregiverDashboardController : ControllerBase
             .Select(group => group.First())
             .ToList();
 
+        var permissionByPatient = await _context.CaregiverPatients
+            .AsNoTracking()
+            .Where(link => link.CaregiverId == caregiver.Id &&
+                link.Status == "APPROVED")
+            .GroupBy(link => link.PatientId)
+            .Select(group => new
+            {
+                PatientId = group.Key,
+                Permissions = group.Select(link => link.Permissions).First()
+            })
+            .ToDictionaryAsync(item => item.PatientId, item => item.Permissions);
+
+        bool HasPermission(int patientId, CaregiverPermission permission) =>
+            permissionByPatient.TryGetValue(patientId, out var permissions) &&
+            (permissions & permission) == permission;
+
         var patientIds = linkedPatients
             .Select(p => p.Id)
             .Distinct()
@@ -104,6 +120,8 @@ public class CaregiverDashboardController : ControllerBase
 
         // Patient information
         var patients = linkedPatients
+            .Where(p => HasPermission(p.Id,
+                CaregiverPermission.ViewPatientProfile))
             .Select(p => new CaregiverDashboardPatientDto
             {
                 PatientId = p.Id,
@@ -125,6 +143,11 @@ public class CaregiverDashboardController : ControllerBase
                 e.Status == "ACTIVE")
             .OrderByDescending(e => e.CreatedAt)
             .ToListAsync();
+        activeEmergencies = activeEmergencies.Where(alert =>
+            HasPermission(alert.PatientId,
+                CaregiverPermission.ReceiveEmergencyAlerts) ||
+            HasPermission(alert.PatientId,
+                CaregiverPermission.ViewEmergencyHistory)).ToList();
 
         // Each patient has an independent local day. A caregiver can monitor
         // patients in different timezones, so one server-local date is invalid.
@@ -158,6 +181,11 @@ public class CaregiverDashboardController : ControllerBase
             .OrderByDescending(log => log.ScheduledTime)
             .Take(20)
             .ToListAsync();
+        missedMedicines = missedMedicines.Where(log =>
+            HasPermission(log.PatientId,
+                CaregiverPermission.ReceiveMissedDoseAlerts) ||
+            HasPermission(log.PatientId,
+                CaregiverPermission.ViewDoseHistory)).ToList();
 
         var todayAllSchedules = await _context.MedicineSchedules
             .AsNoTracking()
@@ -178,6 +206,9 @@ public class CaregiverDashboardController : ControllerBase
         todayAllSchedules = todayAllSchedules
             .Where(schedule =>
             {
+                if (!HasPermission(schedule.Medicine.PatientId,
+                        CaregiverPermission.ViewSchedules))
+                    return false;
                 if (!patientDays.TryGetValue(
                     schedule.Medicine.PatientId, out var day))
                     return false;
@@ -360,6 +391,8 @@ public class CaregiverDashboardController : ControllerBase
         }
 
         var adherence = linkedPatients
+            .Where(patient => HasPermission(patient.Id,
+                CaregiverPermission.ViewAdherenceReports))
             .Select(patient =>
             {
                 var taken = countMap.GetValueOrDefault((patient.Id, "TAKEN"));
@@ -400,6 +433,8 @@ public class CaregiverDashboardController : ControllerBase
             .OrderByDescending(log => log.ScheduledTime)
             .Take(30)
             .ToListAsync();
+        recentLogs = recentLogs.Where(log => HasPermission(log.PatientId,
+            CaregiverPermission.ViewDoseHistory)).ToList();
 
         // Final dashboard response
         var dashboard = new CaregiverDashboardDto
