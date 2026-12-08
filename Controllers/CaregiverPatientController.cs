@@ -528,7 +528,9 @@ public class CaregiverPatientController : ControllerBase
             PreferredContactMethod = cp.Caregiver.PreferredContactMethod ?? "Phone / Email",
             CaregivingNotes = cp.CaregivingNotes,
             IsPrimary = cp.IsPrimary,
-            LinkedSince = cp.CreatedAt
+            LinkedSince = cp.CreatedAt,
+            Permissions = CaregiverPermissionPolicy.Names(cp.Permissions).ToList(),
+            PermissionVersion = cp.PermissionVersion
         }).ToList();
 
         return Ok(dtos);
