@@ -1,6 +1,7 @@
 
 using System.Security.Claims;
 using MediCare.Data;
+using MediCare.Models;
 using MediCare.Services.Interfaces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -16,13 +17,16 @@ public class AdherenceController : ControllerBase
 {
     private readonly IAdherenceService _service;
     private readonly AppDbContext _context;
+    private readonly ICaregiverAuthorizationService _caregiverAuthorization;
 
     public AdherenceController(
         IAdherenceService service,
-        AppDbContext context)
+        AppDbContext context,
+        ICaregiverAuthorizationService caregiverAuthorization)
     {
         _service = service;
         _context = context;
+        _caregiverAuthorization = caregiverAuthorization;
     }
 
     private int GetCurrentUserId()
@@ -82,24 +86,9 @@ public class AdherenceController : ControllerBase
         // CAREGIVER requires patient approval
         if (role == "CAREGIVER")
         {
-            var caregiver = await _context.Caregivers
-                .AsNoTracking()
-                .FirstOrDefaultAsync(c =>
-                    c.UserId == userId);
-
-            if (caregiver == null)
-            {
-                return NotFound(
-                    "Caregiver profile not found.");
-            }
-
-            var isLinked = await _context.CaregiverPatients
-                .AnyAsync(cp =>
-                    cp.CaregiverId == caregiver.Id &&
-                    cp.PatientId == patientId &&
-                    cp.Status == "APPROVED");
-
-            if (!isLinked)
+            if (!await _caregiverAuthorization.CanAccessPatientAsync(
+                    userId, role, patientId,
+                    CaregiverPermission.ViewAdherenceReports))
                 return Forbid();
 
             return null;
