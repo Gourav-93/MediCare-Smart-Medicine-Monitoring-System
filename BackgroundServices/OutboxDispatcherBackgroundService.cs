@@ -114,7 +114,9 @@ public sealed class OutboxDispatcherBackgroundService(
                     Approved = context.CaregiverPatients.Any(link =>
                         link.PatientId == alert.PatientId &&
                         link.Caregiver.UserId == message.RecipientUserId.Value &&
-                        link.Status == "APPROVED")
+                        link.Status == "APPROVED" &&
+                        (link.Permissions & CaregiverPermission.ReceiveEmergencyAlerts) ==
+                            CaregiverPermission.ReceiveEmergencyAlerts)
                 })
                 .FirstOrDefaultAsync(cancellationToken);
 
