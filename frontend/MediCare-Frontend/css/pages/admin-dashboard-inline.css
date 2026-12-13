@@ -1,0 +1,33 @@
+.medicare-inline-0 { display: none !important; }
+.medicare-inline-1 { display: flex !important; align-items: center !important; gap: 12px !important; }
+.medicare-inline-2 { font-size: 20px !important; }
+.medicare-inline-3 { color: #991b1b !important; font-size: 14px !important; }
+.medicare-inline-4 { color: #b91c1c !important; font-size: 12.5px !important; }
+.medicare-inline-5 { background: var(--danger) !important; font-size: 12.5px !important; }
+.medicare-inline-6 { color: var(--primary) !important; }
+.medicare-inline-7 { color: var(--success) !important; }
+.medicare-inline-8 { color: var(--success) !important; }
+.medicare-inline-9 { color: var(--warning) !important; }
+.medicare-inline-10 { color: var(--warning) !important; }
+.medicare-inline-11 { color: var(--warning) !important; }
+.medicare-inline-12 { color: var(--success) !important; }
+.medicare-inline-13 { text-align: center !important; color: var(--text-muted) !important; padding: 20px !important; }
+.medicare-inline-14 { text-align: center !important; color: var(--text-muted) !important; padding: 20px !important; }
+.medicare-inline-15 { display: none !important; align-items: center !important; justify-content: center !important; z-index: 300 !important; }
+.medicare-inline-16 { background: var(--surface) !important; border: 1px solid var(--border) !important; border-radius: 14px !important; padding: 24px !important; width: min(450px, 92vw) !important; box-shadow: var(--shadow-md) !important; }
+.medicare-inline-17 { display: flex !important; justify-content: space-between !important; align-items: center !important; margin-bottom: 16px !important; }
+.medicare-inline-18 { font-size: 17px !important; font-weight: 700 !important; color: var(--text-main) !important; }
+.medicare-inline-19 { border: none !important; background: transparent !important; font-size: 20px !important; cursor: pointer !important; color: var(--text-muted) !important; }
+.medicare-inline-20 { margin-bottom: 12px !important; }
+.medicare-inline-21 { display: block !important; font-size: 12.5px !important; font-weight: 600 !important; margin-bottom: 4px !important; }
+.medicare-inline-22 { width: 100% !important; padding: 8px 12px !important; border: 1px solid var(--border) !important; border-radius: 6px !important; }
+.medicare-inline-23 { margin-bottom: 12px !important; }
+.medicare-inline-24 { display: block !important; font-size: 12.5px !important; font-weight: 600 !important; margin-bottom: 4px !important; }
+.medicare-inline-25 { width: 100% !important; padding: 8px 12px !important; border: 1px solid var(--border) !important; border-radius: 6px !important; }
+.medicare-inline-26 { margin-bottom: 12px !important; }
+.medicare-inline-27 { display: block !important; font-size: 12.5px !important; font-weight: 600 !important; margin-bottom: 4px !important; }
+.medicare-inline-28 { width: 100% !important; padding: 8px 12px !important; border: 1px solid var(--border) !important; border-radius: 6px !important; }
+.medicare-inline-29 { margin-bottom: 16px !important; }
+.medicare-inline-30 { display: block !important; font-size: 12.5px !important; font-weight: 600 !important; margin-bottom: 4px !important; }
+.medicare-inline-31 { width: 100% !important; padding: 8px 12px !important; border: 1px solid var(--border) !important; border-radius: 6px !important; }
+.medicare-inline-32 { display: flex !important; justify-content: flex-end !important; gap: 8px !important; }
