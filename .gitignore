@@ -1,7 +1,41 @@
+
 # Build files
 bin/
 obj/
 
-# Configuration files
-appsettings.json
-appsettings.*.json
+# Visual Studio files
+.vs/
+*.user
+*.suo
+
+# Sensitive local configuration files
+secrets.json
+appsettings.*
+appsettings.Secrets.json
+!appsettings.Example.json
+!/appsettings.Development.json
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Log files
+*.log
+
+# Temporary files
+*.tmp
+
+# Local test and browser artifacts
+TestResults/
+coverage/
+tests/frontend-tests/.edge-qa-*/
+
+# Runtime-generated private profile images
+App_Data/profile-images/
+App_Data/prescriptions/
+
+
+artifacts/
+bin/
+obj/
